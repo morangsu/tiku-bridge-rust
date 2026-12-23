@@ -7,13 +7,14 @@ OCS 与 AI API 之间的 Rust 桥接，带桌面 GUI。旧版 Node 版 Tiku-Brid
 ## 功能
 
 - **HTTP 服务**：POST /query 接收 OCS 的 {title, options, type, images}，调用 OpenAI 兼容 API，返回 {code:1, q, a} 或 {code:0}。
-- **桌面 GUI**（egui）：状态 / 复核 / 配置三个页签；顶部显示服务运行状态、启动/停止、一键复制 OCS 配置。
-- **状态页**：模型、key 是否配置、缓存条数、复核待处理数、查询/成功/失败/缓存/人工命中、Tokens、平均延迟、最近日志；可清空缓存。
+- **桌面 GUI**（egui）：状态 / 复核 / 最近回复（可关闭）/ 配置页签；顶部显示服务运行状态、启动/停止、一键复制 OCS 配置。
+- **状态页**：模型、key 是否配置、缓存条数、复核待处理数、查询/成功/失败/缓存/人工命中、Tokens、平均延迟、最近日志；可清空缓存、打开日志目录、清空日志。
 - **复核页**：失败题列表（只看待处理/全部），查看题干和选项，点击选项或手填答案保存；人工答案压过 API 和缓存；可清除或删除记录。
-- **配置页**：编辑并保存 baseURL、model、apiKeyEnv、timeoutMs、maxTokens、temperature、thinkingMode、reasoningEffort、vision 配置、端口、并发、缓存/复核开关；改端口后自动重启服务。API Key 与启动口令在「密钥（本机加密）」区单独保存。
+- **配置页**：编辑并保存 baseURL、model、apiKeyEnv、timeoutMs、maxTokens、temperature、thinkingMode、reasoningEffort、vision 配置、端口、并发、缓存/复核开关、日志配置（previewChars、maxLines、maxBytes、keepFiles、recordReplies、maxReplies）；改端口后自动重启服务。API Key 与启动口令在「密钥（本机加密）」区单独保存。
 - **答案格式**：单选/多选返回选项文本；判断返回 对/错；填空按题干空位标记（____、（））输出对应长度的 JSON 数组；问答题合并为单元素数组（修复 OCS 无法填写的问题）。
 - **模型与准确率**：默认使用 DeepSeek 官方当前模型 `deepseek-flash`（旧 `deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 停用）。默认对官方地址开启思考模式（`thinking` / `reasoning_effort=high`）：先推理再输出 JSON，答案更准，但更慢、消耗更多输出 token；可在配置页切换 low/high/max 或关闭。默认 `maxTokens=8192`、`timeoutMs=55000`；OCS 单次请求约 60 秒超时，建议 `maxTokens` 不低于 2048、`timeoutMs` 不超过 55000。非 DeepSeek 官方地址默认不发送 DeepSeek 专有字段，需要时手动选「开启」。
 - **缓存**：按题干+选项+题型+图片+baseURL+模型+思考模式+思考强度哈希，落 data/cache.json，版本 4；重启后仍有效。修改模型或思考设置会自动切换到新缓存，不会复用旧设置下的答案。
+- **日志与最近回复**：data/bridge.log 为 JSON Lines；默认单文件 5 MB 自动轮转为 bridge.log.1 ... .3，界面只加载最近 500 行；previewChars 控制题干预览长度。状态页可打开日志目录或清空日志（含轮转备份）。默认在内存保留最近 50 条完整 API 回复（content / reasoning_content / usage），可在配置页关闭或调整条数；不写入磁盘，退出即清空。
 - **图片题**：OCS 传 images 时按 OpenAI 兼容 image_url 发送；可单独配置 vision provider。
 - **并发**：默认 3，可配置；建议保持 3 以降低触发 API 限流的概率。
 - **key 安全**：key 存入本机加密的 secrets.bin（TPM 首选、DPAPI 降级）或环境变量，不写入 config.json，不进 exe、不进日志、不进 OCS 配置；错误信息里的 key 替换为 ***。
@@ -116,6 +117,13 @@ API key 不再写入 config.json。运行时在 GUI 的「配置 → 密钥（�
 3. 确认关闭 OCS 自带的题库缓存，并在桥接状态页清空缓存；模型/思考设置变化后缓存键已不同，不会复用旧答案。
 4. 若仍然偏低：把模型改为 `deepseek-v4-pro`（更强、更慢、更贵，当前不支持图片），或提供一条错题（题干+选项+桥接返回的答案+正确答案）核对是模型答错还是 OCS 选项匹配问题。
 5. 超时或空响应先看 `data/bridge.log` 的 `fail` 原因：`truncated-response` 提高 `maxTokens`；`empty-response: reasoning-only` 提高 `maxTokens` 或降低思考强度。OCS 约 60 秒会主动超时，思考强度越高响应越慢，请结合并发和题量评估。
+
+## 日志与最近 API 回复
+
+- 日志写在 `data/bridge.log`，每行一条 JSON。单文件达到 `log.maxBytes`（默认 5 MB）后，在下一次写入前轮转：当前文件变成 `bridge.log.1`，旧备份依次后移，最多保留 `log.keepFiles` 份（默认 3）。`log.maxLines` 只控制启动加载和界面显示的行数，不删除磁盘上的旧日志。
+- `log.previewChars`（默认 80）只控制日志里题干预览的长度；答案预览（120）、解析失败 raw（300）、错误原因（200）仍使用各自固定上限。
+- 状态页「打开日志目录」打开日志所在目录；「清空日志」会清空内存日志、截断当前日志并删除轮转备份。
+- 勾选配置页「记录最近 API 回复（仅内存）」（默认开启）后，顶部出现「最近回复」页，显示最近 `maxReplies`（默认 50）次成功返回的 API 调用的完整 `content`、`reasoning_content`、解析答案、模型、耗时和 token 用量。只保存在内存，退出程序即清空；缓存命中不会产生新记录，请求失败请查看复核/日志。原始回复可能包含题目和答案，请勿公开分享。
 
 ## 文件
 

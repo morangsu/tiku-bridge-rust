@@ -10,7 +10,23 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab { Status, Review, Config }
+enum Tab { Status, Review, Replies, Config }
+
+fn open_in_file_manager(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
 
 pub struct ServerHandle {
     running: bool,
@@ -342,13 +358,70 @@ impl TikuApp {
             if ui.button("清空缓存").clicked() {
                 match core::clear_cache(&self.state) { Ok(_) => self.status_msg = "缓存已清空".to_string(), Err(e) => self.status_msg = format!("清空失败: {}", e) }
             }
+            let log_path = self.data_dir.join(&config.log.file);
+            if ui.button("打开日志目录").clicked() {
+                if let Some(dir) = log_path.parent() { open_in_file_manager(dir); }
+            }
+            if ui.button("清空日志").clicked() {
+                match self.state.clear_logs() {
+                    Ok(_) => self.status_msg = "日志已清空（含轮转备份）".to_string(),
+                    Err(e) => self.status_msg = e,
+                }
+            }
         });
         ui.separator();
-        ui.label("最近日志");
+        ui.horizontal(|ui| {
+            ui.label("最近日志");
+            ui.small(format!("文件: {}（超过上限自动轮转）", self.data_dir.join(&config.log.file).display()));
+        });
         egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
             for entry in &logs {
                 let extra = if entry.extra.is_empty() { String::new() } else { format!(" {}", serde_json::to_string(&entry.extra).unwrap_or_default()) };
                 ui.monospace(format!("[{}] {} {} {}", entry.ts, entry.level, entry.msg, extra));
+            }
+        });
+    }
+
+    fn replies_tab(&mut self, ui: &mut egui::Ui) {
+        let (replies, enabled, max_replies) = {
+            let d = self.state.data.lock().unwrap();
+            (d.replies.iter().cloned().collect::<Vec<_>>(), d.config.log.record_replies, d.config.log.max_replies)
+        };
+        ui.horizontal(|ui| {
+            ui.heading("最近 API 回复");
+            if ui.button("清空回复").clicked() {
+                self.state.clear_replies();
+                self.status_msg = "最近回复已清空".to_string();
+            }
+        });
+        ui.small(format!("仅保存在内存中（最多 {} 条），退出程序后清空；缓存命中不会产生新记录，请求失败请查看复核/日志。原始回复可能包含题目与答案，请勿公开分享。", max_replies));
+        if !enabled {
+            ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "该功能当前已关闭：请在配置页「日志」区勾选「记录最近 API 回复（仅内存）」并保存。");
+            return;
+        }
+        if replies.is_empty() {
+            ui.label("暂无 API 回复。");
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in replies.iter().rev() {
+                ui.separator();
+                ui.add(egui::Label::new(egui::RichText::new(format!(
+                    "[{}] {} · {} · finish={} · thinking={} · reasoningTokens={} · {} ms · {} tokens · images={}",
+                    r.ts, r.model, r.qtype, r.finish_reason, r.thinking, r.reasoning_tokens, r.latency_ms, r.total_tokens, r.images
+                )).monospace()).wrap());
+                ui.add(egui::Label::new(format!("题目：{}", r.title)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!(
+                    "解析答案：{}",
+                    r.parsed_answer.as_deref().unwrap_or("（未解析/格式错误）")
+                )).monospace()).wrap().selectable(true));
+                ui.label("API content（完整）:");
+                let content_text = if r.content.is_empty() { "（空）" } else { r.content.as_str() };
+                ui.add(egui::Label::new(egui::RichText::new(content_text).monospace()).wrap().selectable(true));
+                if !r.reasoning_content.is_empty() {
+                    ui.label("reasoning_content（思考过程）:");
+                    ui.add(egui::Label::new(egui::RichText::new(r.reasoning_content.as_str()).monospace()).wrap().selectable(true));
+                }
             }
         });
     }
@@ -439,10 +512,18 @@ impl TikuApp {
                 let mut next = self.config_edit.clone();
                 next.api.api_key = api_key;
                 next.vision.api_key = vision_key;
+                let record_replies = next.log.record_replies;
+                let max_replies = next.log.max_replies.clamp(1, 500);
                 {
                     let mut d = self.state.data.lock().unwrap();
                     d.config = next;
+                    if !record_replies {
+                        d.replies.clear();
+                    } else {
+                        while d.replies.len() > max_replies { d.replies.pop_front(); }
+                    }
                 }
+                if !record_replies && self.tab == Tab::Replies { self.tab = Tab::Status; }
                 let sem = Arc::new(tokio::sync::Semaphore::new(self.config_edit.concurrency.max(1)));
                 *self.state.semaphore.lock().unwrap() = sem;
                 if (old_port != self.config_edit.port || old_host != self.config_edit.host) && self.server.running {
@@ -651,6 +732,27 @@ impl TikuApp {
             ui.add_space(6.0);
             ui.separator();
 
+            ui.heading("日志");
+            egui::Grid::new("log_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("文件名"); ui.text_edit_singleline(&mut self.config_edit.log.file); ui.end_row();
+                ui.label("题干预览字符"); ui.add(egui::DragValue::new(&mut self.config_edit.log.preview_chars).range(20..=2000)); ui.end_row();
+                ui.label("界面保留行数"); ui.add(egui::DragValue::new(&mut self.config_edit.log.max_lines).range(50..=5000)); ui.end_row();
+                ui.label("单文件上限");
+                let mut mb = (self.config_edit.log.max_bytes / (1024 * 1024)).max(1);
+                if ui.add(egui::DragValue::new(&mut mb).range(1..=100).suffix(" MB")).changed() {
+                    self.config_edit.log.max_bytes = mb * 1024 * 1024;
+                }
+                ui.end_row();
+                ui.label("轮转保留份数"); ui.add(egui::DragValue::new(&mut self.config_edit.log.keep_files).range(1..=10)); ui.end_row();
+                ui.label("最近 API 回复"); ui.checkbox(&mut self.config_edit.log.record_replies, "记录（仅内存）"); ui.end_row();
+                ui.label("保留回复条数"); ui.add_enabled(self.config_edit.log.record_replies, egui::DragValue::new(&mut self.config_edit.log.max_replies).range(1..=500)); ui.end_row();
+            });
+            ui.small("日志超过单文件上限后自动轮转为 bridge.log.1、.2…，只保留指定份数；界面保留行数只影响启动加载与显示，不会删除旧日志。");
+            ui.small("题干预览字符只控制日志里的题干预览；答案/raw/错误仍使用各自固定上限。启用「记录最近 API 回复」后顶部出现「最近回复」页，内容仅保存在内存，退出即清空。");
+            ui.label(format!("当前日志文件: {}", self.data_dir.join(&self.config_edit.log.file).display()));
+            ui.add_space(6.0);
+            ui.separator();
+
             ui.heading("数据与文件");
             ui.label(format!("配置文件: {}", self.config_path.display()));
             ui.label(format!("数据目录: {}", self.data_dir.display()));
@@ -669,15 +771,18 @@ impl TikuApp {
         egui::Panel::top("top_panel").show(ui, |ui| { self.top_bar(ui); });
         egui::Panel::bottom("bottom_panel").show(ui, |ui| { ui.label(&self.status_msg); });
         egui::CentralPanel::default().show(ui, |ui| {
+            let show_replies = self.state.data.lock().unwrap().config.log.record_replies;
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Status, "状态");
                 ui.selectable_value(&mut self.tab, Tab::Review, "复核");
+                if show_replies { ui.selectable_value(&mut self.tab, Tab::Replies, "最近回复"); }
                 ui.selectable_value(&mut self.tab, Tab::Config, "配置");
             });
             ui.separator();
             match self.tab {
                 Tab::Status => self.status_tab(ui),
                 Tab::Review => self.review_tab(ui),
+                Tab::Replies => self.replies_tab(ui),
                 Tab::Config => self.config_tab(ui),
             }
         });
@@ -697,7 +802,7 @@ impl eframe::App for TikuApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ReviewItem;
+    use crate::core::{ApiReply, ReviewItem};
 
     #[test]
     fn render_all_tabs() {
@@ -719,6 +824,21 @@ mod tests {
                 auto_answer: None,
                 created_at: String::new(),
                 updated_at: "2026".into(),
+            });
+            d.replies.push_back(ApiReply {
+                ts: "2026-12-24T00:00:00+08:00".into(),
+                title: "测试题".into(),
+                qtype: "single".into(),
+                model: "deepseek-flash".into(),
+                finish_reason: "stop".into(),
+                thinking: true,
+                reasoning_tokens: 2,
+                latency_ms: 10,
+                total_tokens: 20,
+                images: 0,
+                parsed_answer: Some("甲".into()),
+                content: "{\"a\":\"A\"}".into(),
+                reasoning_content: "内部思考".into(),
             });
         }
         let runtime = Arc::new(Runtime::new().unwrap());
@@ -743,7 +863,7 @@ mod tests {
             unlock_prompt_focus: false,
             unlock_error: String::new(),
         };
-        for tab in [Tab::Status, Tab::Review, Tab::Config] {
+        for tab in [Tab::Status, Tab::Review, Tab::Replies, Tab::Config] {
             app.tab = tab;
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| { app.draw(ui); });

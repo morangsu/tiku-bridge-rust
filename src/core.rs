@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -84,12 +84,33 @@ pub struct LogEntry {
     pub extra: Map<String, Value>,
 }
 
+/// 最近一次 API 调用的完整回复。仅保存在内存中，不写入磁盘。
+#[derive(Clone, Debug)]
+pub struct ApiReply {
+    pub ts: String,
+    pub title: String,
+    pub qtype: String,
+    pub model: String,
+    pub finish_reason: String,
+    pub thinking: bool,
+    pub reasoning_tokens: u64,
+    pub latency_ms: u64,
+    pub total_tokens: u64,
+    pub images: usize,
+    pub parsed_answer: Option<String>,
+    /// DeepSeek/OpenAI 的 choices[0].message.content 原文。
+    pub content: String,
+    /// 思考模式的 reasoning_content；非思考模式为空。
+    pub reasoning_content: String,
+}
+
 pub struct AppData {
     pub config: Config,
     pub stats: Stats,
     pub cache: HashMap<String, CacheEntry>,
     pub review: ReviewStore,
     pub logs: VecDeque<LogEntry>,
+    pub replies: VecDeque<ApiReply>,
     pub started_at: Instant,
 }
 
@@ -149,7 +170,7 @@ impl AppState {
             None => SecretStatus::default(),
         };
         Self {
-            data: Arc::new(Mutex::new(AppData { config, stats: Stats::default(), cache, review, logs, started_at: Instant::now() })),
+            data: Arc::new(Mutex::new(AppData { config, stats: Stats::default(), cache, review, logs, replies: VecDeque::new(), started_at: Instant::now() })),
             config_path,
             data_dir,
             secrets_path,
@@ -293,20 +314,68 @@ impl AppState {
             other => { let mut m = Map::new(); m.insert("value".to_string(), other); m }
         };
         let entry = LogEntry { ts: log_timestamp(), level: level.to_string(), msg: msg.to_string(), extra: extra_map };
-        let log_file = {
-            let mut data = self.data.lock().unwrap();
-            data.logs.push_back(entry.clone());
-            let max = data.config.log.max_lines.max(50);
-            while data.logs.len() > max { data.logs.pop_front(); }
-            self.data_dir.join(&data.config.log.file)
-        };
+        let mut data = self.data.lock().unwrap();
+        data.logs.push_back(entry.clone());
+        let max = data.config.log.max_lines.max(50);
+        while data.logs.len() > max { data.logs.pop_front(); }
+        let log_file = self.data_dir.join(&data.config.log.file);
+        if let Some(parent) = log_file.parent() { let _ = fs::create_dir_all(parent); }
+        rotate_log_if_needed(&log_file, data.config.log.max_bytes, data.config.log.keep_files);
         if let Ok(line) = serde_json::to_string(&entry) {
-            if let Some(parent) = log_file.parent() { let _ = fs::create_dir_all(parent); }
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file) {
                 let _ = writeln!(f, "{}", line);
             }
         }
     }
+
+    pub fn record_api_reply(&self, reply: ApiReply) {
+        let mut data = self.data.lock().unwrap();
+        if !data.config.log.record_replies { return; }
+        let max = data.config.log.max_replies.clamp(1, 500);
+        data.replies.push_back(reply);
+        while data.replies.len() > max { data.replies.pop_front(); }
+    }
+
+    pub fn clear_replies(&self) {
+        self.data.lock().unwrap().replies.clear();
+    }
+
+    pub fn clear_logs(&self) -> Result<(), String> {
+        let mut data = self.data.lock().unwrap();
+        data.logs.clear();
+        let log_file = self.data_dir.join(&data.config.log.file);
+        if let Some(parent) = log_file.parent() { let _ = fs::create_dir_all(parent); }
+        fs::write(&log_file, "").map_err(|e| format!("清空日志失败: {e}"))?;
+        let keep = data.config.log.keep_files.clamp(1, 20);
+        for i in 1..=keep {
+            let _ = fs::remove_file(rotated_log_path(&log_file, i));
+        }
+        Ok(())
+    }
+}
+
+pub fn rotated_log_path(log_file: &Path, index: usize) -> PathBuf {
+    let mut name = log_file.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(format!(".{index}"));
+    log_file.with_file_name(name)
+}
+
+/// 在追加下一条日志前检查大小；达到上限时把 bridge.log 轮转为 .1，旧备份依次后移。
+fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, keep_files: usize) {
+    if max_bytes == 0 { return; }
+    let len = fs::metadata(log_file).map(|m| m.len()).unwrap_or(0);
+    if len < max_bytes { return; }
+    let keep = keep_files.clamp(1, 20);
+    let _ = fs::remove_file(rotated_log_path(log_file, keep));
+    for i in (1..keep).rev() {
+        let src = rotated_log_path(log_file, i);
+        let dst = rotated_log_path(log_file, i + 1);
+        if src.exists() {
+            let _ = fs::remove_file(&dst);
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+    let _ = fs::rename(log_file, rotated_log_path(log_file, 1));
 }
 
 pub fn now_ms() -> u64 {
@@ -415,6 +484,7 @@ fn provider_for(config: &Config, images: &[String]) -> Provider {
 
 struct LlmResult {
     text: String,
+    reasoning_content: String,
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
@@ -488,6 +558,8 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
     let message = choice.and_then(|c| c.get("message"));
     let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let content_text = message.and_then(|m| m.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+    let reasoning_content = message.and_then(|m| m.get("reasoning_content"))
+        .and_then(|v| v.as_str()).unwrap_or("").to_string();
     let response_model = json.get("model").and_then(|v| v.as_str()).unwrap_or(&p.model).to_string();
     if finish_reason == "length" {
         return Err(format!("truncated-response: maxTokens={}，请提高 maxTokens 或降低思考强度", p.max_tokens));
@@ -513,6 +585,7 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
         .unwrap_or(0);
     Ok(LlmResult {
         text: content_text.to_string(),
+        reasoning_content,
         prompt_tokens,
         completion_tokens,
         total_tokens,
@@ -600,7 +673,27 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
     let _permit = match sem.acquire().await { Ok(p) => p, Err(e) => return json!({"code": 0, "q": title, "reason": format!("semaphore: {e}")}) };
     let result = call_llm(state, &title, &options, &qtype, &images, &config).await;
     match result {
-        Ok(llm) => match parse_answer(&qtype, &options, &llm.text, &title) {
+        Ok(llm) => {
+            let parsed = parse_answer(&qtype, &options, &llm.text, &title);
+            if config.log.record_replies {
+                state.record_api_reply(ApiReply {
+                    ts: now_iso(),
+                    title: title.clone(),
+                    qtype: qtype.clone(),
+                    model: llm.model.clone(),
+                    finish_reason: llm.finish_reason.clone(),
+                    thinking: llm.thinking,
+                    reasoning_tokens: llm.reasoning_tokens,
+                    latency_ms: llm.latency_ms,
+                    total_tokens: llm.total_tokens,
+                    images: images.len(),
+                    parsed_answer: parsed.clone(),
+                    content: llm.text.clone(),
+                    reasoning_content: llm.reasoning_content.clone(),
+                });
+            }
+            let preview_chars = config.log.preview_chars.clamp(20, 2000);
+            match parsed {
             Some(a) => {
                 {
                     let mut data = state.data.lock().unwrap();
@@ -628,7 +721,7 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
                     let _ = state.save_cache(&data);
                     let _ = state.save_review(&data);
                 }
-                state.log_event("info", "hit", json!({"title": preview(&title, 80), "type": qtype, "answer": preview(&a, 120), "model": llm.model, "finish": llm.finish_reason, "thinking": llm.thinking, "reasoningTokens": llm.reasoning_tokens, "latencyMs": llm.latency_ms, "tokens": llm.total_tokens, "images": images.len()}));
+                state.log_event("info", "hit", json!({"title": preview(&title, preview_chars), "type": qtype, "answer": preview(&a, 120), "model": llm.model, "finish": llm.finish_reason, "thinking": llm.thinking, "reasoningTokens": llm.reasoning_tokens, "latencyMs": llm.latency_ms, "tokens": llm.total_tokens, "images": images.len()}));
                 json!({"code": 1, "q": title, "a": a})
             }
             None => {
@@ -638,10 +731,11 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
                     upsert_review(&mut data, &hash, &title, &options, &qtype, images.len(), "unparsed-answer");
                     let _ = state.save_review(&data);
                 }
-                state.log_event("warn", "unparsed", json!({"title": preview(&title, 80), "type": qtype, "raw": preview(&llm.text, 300), "model": llm.model}));
+                state.log_event("warn", "unparsed", json!({"title": preview(&title, preview_chars), "type": qtype, "raw": preview(&llm.text, 300), "model": llm.model}));
                 json!({"code": 0, "q": title, "reason": "unparsed-answer"})
             }
-        },
+            }
+        }
         Err(reason) => {
             {
                 let mut data = state.data.lock().unwrap();
@@ -649,7 +743,8 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
                 upsert_review(&mut data, &hash, &title, &options, &qtype, images.len(), &reason);
                 let _ = state.save_review(&data);
             }
-            state.log_event("error", "fail", json!({"title": preview(&title, 80), "type": qtype, "reason": preview(&reason, 200)}));
+            let preview_chars = config.log.preview_chars.clamp(20, 2000);
+            state.log_event("error", "fail", json!({"title": preview(&title, preview_chars), "type": qtype, "reason": preview(&reason, 200)}));
             json!({"code": 0, "q": title, "reason": reason})
         }
     }
@@ -672,7 +767,8 @@ pub fn manual_save(state: &AppState, hash: &str, answer: &str) -> Result<String,
         }
         let _ = state.save_review(&data);
     }
-    state.log_event("info", "manual", json!({"title": preview(&item.title, 80), "answer": preview(&a, 120)}));
+    let preview_chars = { state.data.lock().unwrap().config.log.preview_chars.clamp(20, 2000) };
+    state.log_event("info", "manual", json!({"title": preview(&item.title, preview_chars), "answer": preview(&a, 120)}));
     Ok(a)
 }
 
@@ -758,5 +854,80 @@ mod log_time_tests {
         let p3 = provider_for(&cfg3, &[]);
         let k3 = cache_key("题干", &vec!["甲".to_string()], "single", &[], &p3);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn rotates_log_files_and_keeps_limit() {
+        let dir = std::env::temp_dir().join(format!("tiku-log-rotate-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("bridge.log");
+        fs::write(&log, "x".repeat(200)).unwrap();
+        rotate_log_if_needed(&log, 100, 2);
+        assert!(!log.exists());
+        assert!(rotated_log_path(&log, 1).exists());
+        assert!(!rotated_log_path(&log, 2).exists());
+
+        fs::write(&log, "y".repeat(200)).unwrap();
+        rotate_log_if_needed(&log, 100, 2);
+        assert_eq!(fs::read_to_string(rotated_log_path(&log, 1)).unwrap(), "y".repeat(200));
+        assert_eq!(fs::read_to_string(rotated_log_path(&log, 2)).unwrap(), "x".repeat(200));
+
+        fs::write(&log, "z".repeat(200)).unwrap();
+        rotate_log_if_needed(&log, 100, 2);
+        assert_eq!(fs::read_to_string(rotated_log_path(&log, 1)).unwrap(), "z".repeat(200));
+        assert_eq!(fs::read_to_string(rotated_log_path(&log, 2)).unwrap(), "y".repeat(200));
+        assert!(!log.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_logs_clears_memory_and_rotated_files() {
+        let dir = std::env::temp_dir().join(format!("tiku-log-clear-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(Config::default(), dir.join("config.json"), dir.clone());
+        state.log_event("info", "test", json!({}));
+        let log = dir.join("bridge.log");
+        assert!(log.exists());
+        fs::write(rotated_log_path(&log, 1), "old").unwrap();
+        state.clear_logs().unwrap();
+        assert!(state.data.lock().unwrap().logs.is_empty());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        assert!(!rotated_log_path(&log, 1).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_replies_are_capped_in_memory() {
+        let dir = std::env::temp_dir().join(format!("tiku-replies-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.log.max_replies = 2;
+        let state = AppState::new(cfg, dir.join("config.json"), dir.clone());
+        for i in 0..3 {
+            state.record_api_reply(ApiReply {
+                ts: i.to_string(),
+                title: format!("q{i}"),
+                qtype: "single".into(),
+                model: "deepseek-flash".into(),
+                finish_reason: "stop".into(),
+                thinking: true,
+                reasoning_tokens: 1,
+                latency_ms: 1,
+                total_tokens: 2,
+                images: 0,
+                parsed_answer: Some("甲".into()),
+                content: format!("c{i}"),
+                reasoning_content: String::new(),
+            });
+        }
+        let d = state.data.lock().unwrap();
+        assert_eq!(d.replies.len(), 2);
+        assert_eq!(d.replies.front().unwrap().title, "q1");
+        assert_eq!(d.replies.back().unwrap().title, "q2");
+        drop(d);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

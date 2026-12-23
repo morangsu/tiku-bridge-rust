@@ -28,5 +28,5 @@
   "concurrency": 3,
   "cache": { "enabled": true, "file": "cache.json", "ttlMs": 0, "maxEntries": 5000 },
   "review": { "enabled": true, "file": "review.json" },
-  "log": { "file": "bridge.log", "previewChars": 80, "maxLines": 500 }
+  "log": { "file": "bridge.log", "previewChars": 80, "maxLines": 500, "maxBytes": 5242880, "keepFiles": 3, "recordReplies": true, "maxReplies": 50 }
 }

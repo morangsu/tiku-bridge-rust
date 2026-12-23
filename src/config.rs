@@ -129,11 +129,27 @@ pub struct LogConfig {
     pub file: String,
     pub preview_chars: usize,
     pub max_lines: usize,
+    /// 单个日志文件的上限（字节）；超过后自动轮转。
+    pub max_bytes: u64,
+    /// 轮转备份保留份数（bridge.log.1 ... .N）。
+    pub keep_files: usize,
+    /// 是否在内存中保留最近 API 回复（不落盘）。
+    pub record_replies: bool,
+    /// 内存中最多保留多少条 API 回复。
+    pub max_replies: usize,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { file: "bridge.log".to_string(), preview_chars: 80, max_lines: 500 }
+        Self {
+            file: "bridge.log".to_string(),
+            preview_chars: 80,
+            max_lines: 500,
+            max_bytes: 5 * 1024 * 1024,
+            keep_files: 3,
+            record_replies: true,
+            max_replies: 50,
+        }
     }
 }
 
@@ -213,6 +229,11 @@ fn normalize_config(mut cfg: Config) -> Config {
     cfg.api.reasoning_effort = normalized_reasoning_effort(&cfg.api.reasoning_effort).to_string();
     cfg.vision.thinking_mode = normalized_thinking_mode(&cfg.vision.thinking_mode).to_string();
     cfg.vision.reasoning_effort = normalized_reasoning_effort(&cfg.vision.reasoning_effort).to_string();
+    cfg.log.preview_chars = cfg.log.preview_chars.clamp(20, 2000);
+    cfg.log.max_lines = cfg.log.max_lines.clamp(50, 5000);
+    cfg.log.max_bytes = cfg.log.max_bytes.clamp(64 * 1024, 100 * 1024 * 1024);
+    cfg.log.keep_files = cfg.log.keep_files.clamp(1, 20);
+    cfg.log.max_replies = cfg.log.max_replies.clamp(1, 500);
 
     let model = cfg.api.model.trim().to_lowercase();
     let official = is_deepseek_endpoint(&cfg.api.base_url);
@@ -279,6 +300,12 @@ mod tests {
         assert_eq!(cfg.api.max_tokens, 8192);
         assert_eq!(cfg.api.timeout_ms, 55000);
         assert_eq!(cfg.concurrency, 3);
+        assert_eq!(cfg.log.preview_chars, 80);
+        assert_eq!(cfg.log.max_lines, 500);
+        assert_eq!(cfg.log.max_bytes, 5 * 1024 * 1024);
+        assert_eq!(cfg.log.keep_files, 3);
+        assert!(cfg.log.record_replies);
+        assert_eq!(cfg.log.max_replies, 50);
     }
 
     #[test]
@@ -321,5 +348,16 @@ mod tests {
         assert!(is_deepseek_endpoint("https://API.DEEPSEEK.COM:443/chat/completions"));
         assert!(!is_deepseek_endpoint("https://api.deepseek.com.example.org"));
         assert!(!is_deepseek_endpoint("https://example.com/api.deepseek.com"));
+    }
+
+    #[test]
+    fn old_log_config_gets_new_defaults() {
+        let cfg: LogConfig = serde_json::from_str(
+            r#"{"file":"bridge.log","previewChars":80,"maxLines":500}"#,
+        ).unwrap();
+        assert_eq!(cfg.max_bytes, 5 * 1024 * 1024);
+        assert_eq!(cfg.keep_files, 3);
+        assert!(cfg.record_replies);
+        assert_eq!(cfg.max_replies, 50);
     }
 }
