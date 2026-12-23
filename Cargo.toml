@@ -1,6 +1,6 @@
 [package]
 name = "Tiku-Bridge-Rust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -23,7 +23,7 @@ zeroize = "1.9.2"
 getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
