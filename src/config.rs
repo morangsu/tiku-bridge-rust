@@ -43,18 +43,23 @@ pub struct ApiConfig {
     pub timeout_ms: u64,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// "auto" = 只对 DeepSeek 官方地址发送思考参数；"enabled"/"disabled" = 强制开关。
+    pub thinking_mode: String,
+    pub reasoning_effort: String,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             base_url: "https://api.deepseek.com".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api_key: String::new(),
             api_key_env: "DEEPSEEK_API_KEY".to_string(),
-            timeout_ms: 45000,
-            max_tokens: 512,
+            timeout_ms: 55000,
+            max_tokens: 8192,
             temperature: 0.0,
+            thinking_mode: "auto".to_string(),
+            reasoning_effort: "high".to_string(),
         }
     }
 }
@@ -70,6 +75,8 @@ pub struct VisionConfig {
     pub timeout_ms: u64,
     pub max_tokens: u32,
     pub temperature: f32,
+    pub thinking_mode: String,
+    pub reasoning_effort: String,
 }
 
 impl Default for VisionConfig {
@@ -79,9 +86,11 @@ impl Default for VisionConfig {
             model: String::new(),
             api_key: String::new(),
             api_key_env: String::new(),
-            timeout_ms: 45000,
-            max_tokens: 512,
+            timeout_ms: 55000,
+            max_tokens: 8192,
             temperature: 0.0,
+            thinking_mode: "auto".to_string(),
+            reasoning_effort: "high".to_string(),
         }
     }
 }
@@ -157,11 +166,75 @@ pub fn data_dir(root: &Path, cfg: &Config) -> PathBuf {
 pub fn load_config(path: &Path) -> Config {
     match fs::read_to_string(path) {
         Ok(s) => match serde_json::from_str::<Config>(&s) {
-            Ok(c) => c,
+            Ok(c) => normalize_config(c),
             Err(e) => { eprintln!("config parse error {}: {}", path.display(), e); Config::default() }
         },
         Err(_) => Config::default(),
     }
+}
+
+/// 判断 baseURL 是否指向 DeepSeek 官方服务。只有官方地址才会在自动模式下发送 DeepSeek 专有的
+/// thinking / reasoning_effort 字段，避免破坏其他 OpenAI 兼容服务的请求。
+pub fn is_deepseek_endpoint(base_url: &str) -> bool {
+    let lower = base_url.trim().to_lowercase();
+    let without_scheme = lower.split_once("://").map(|(_, rest)| rest).unwrap_or(&lower);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .last()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host == "api.deepseek.com" || host.ends_with(".deepseek.com")
+}
+
+pub fn normalized_thinking_mode(mode: &str) -> &'static str {
+    match mode.trim().to_lowercase().as_str() {
+        "enabled" | "on" | "true" => "enabled",
+        "disabled" | "off" | "false" => "disabled",
+        _ => "auto",
+    }
+}
+
+pub fn normalized_reasoning_effort(effort: &str) -> &'static str {
+    match effort.trim().to_lowercase().as_str() {
+        "low" | "minimal" => "low",
+        "max" | "ultra" => "max",
+        _ => "high",
+    }
+}
+
+/// 兼容旧配置：把已停用的模型 ID 迁到当前 DeepSeek 模型，并给思考模式补足 token/超时预算。
+fn normalize_config(mut cfg: Config) -> Config {
+    cfg.api.thinking_mode = normalized_thinking_mode(&cfg.api.thinking_mode).to_string();
+    cfg.api.reasoning_effort = normalized_reasoning_effort(&cfg.api.reasoning_effort).to_string();
+    cfg.vision.thinking_mode = normalized_thinking_mode(&cfg.vision.thinking_mode).to_string();
+    cfg.vision.reasoning_effort = normalized_reasoning_effort(&cfg.vision.reasoning_effort).to_string();
+
+    let model = cfg.api.model.trim().to_lowercase();
+    let official = is_deepseek_endpoint(&cfg.api.base_url);
+    // deepseek-chat / deepseek-reasoner 已于 2026-07-24 停止服务；官方接口改用 deepseek-flash。
+    if official && (model == "deepseek-chat" || model == "deepseek-reasoner") {
+        cfg.api.model = "deepseek-flash".to_string();
+        if model == "deepseek-reasoner" {
+            cfg.api.thinking_mode = "enabled".to_string();
+        }
+    }
+    if official && (cfg.api.model.eq_ignore_ascii_case("deepseek-flash")
+        || cfg.api.model.eq_ignore_ascii_case("deepseek-v4-pro"))
+    {
+        // 旧默认 maxTokens=512 在思考模式下容易把输出截断；旧默认超时 45s 对 high 思考也偏短。
+        if cfg.api.max_tokens <= 512 {
+            cfg.api.max_tokens = 8192;
+        }
+        if cfg.api.thinking_mode != "disabled" && cfg.api.timeout_ms == 45000 {
+            cfg.api.timeout_ms = 55000;
+        }
+    }
+    cfg
 }
 
 pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
@@ -190,4 +263,63 @@ pub fn ocs_config(port: u16) -> String {
         "handler": "return (res) => res.code===1 ? [res.q, res.a] : undefined"
     }]);
     serde_json::to_string_pretty(&v).unwrap_or_else(|_| "[]".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_use_current_deepseek_model_and_thinking() {
+        let cfg = Config::default();
+        assert_eq!(cfg.api.base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.api.model, "deepseek-flash");
+        assert_eq!(cfg.api.thinking_mode, "auto");
+        assert_eq!(cfg.api.reasoning_effort, "high");
+        assert_eq!(cfg.api.max_tokens, 8192);
+        assert_eq!(cfg.api.timeout_ms, 55000);
+        assert_eq!(cfg.concurrency, 3);
+    }
+
+    #[test]
+    fn migrates_legacy_deepseek_models() {
+        let mut cfg = Config::default();
+        cfg.api.model = "deepseek-chat".to_string();
+        cfg.api.max_tokens = 512;
+        cfg.api.timeout_ms = 45000;
+        let cfg = normalize_config(cfg);
+        assert_eq!(cfg.api.model, "deepseek-flash");
+        assert_eq!(cfg.api.thinking_mode, "auto");
+        assert_eq!(cfg.api.max_tokens, 8192);
+        assert_eq!(cfg.api.timeout_ms, 55000);
+    }
+
+    #[test]
+    fn legacy_reasoner_enables_thinking() {
+        let mut cfg = Config::default();
+        cfg.api.model = "deepseek-reasoner".to_string();
+        let cfg = normalize_config(cfg);
+        assert_eq!(cfg.api.model, "deepseek-flash");
+        assert_eq!(cfg.api.thinking_mode, "enabled");
+    }
+
+    #[test]
+    fn leaves_custom_endpoint_model_unchanged() {
+        let mut cfg = Config::default();
+        cfg.api.base_url = "https://example.com/v1".to_string();
+        cfg.api.model = "deepseek-chat".to_string();
+        cfg.api.max_tokens = 512;
+        let cfg = normalize_config(cfg);
+        assert_eq!(cfg.api.model, "deepseek-chat");
+        assert_eq!(cfg.api.max_tokens, 512);
+    }
+
+    #[test]
+    fn detects_deepseek_hosts() {
+        assert!(is_deepseek_endpoint("https://api.deepseek.com"));
+        assert!(is_deepseek_endpoint("https://api.deepseek.com/v1"));
+        assert!(is_deepseek_endpoint("https://API.DEEPSEEK.COM:443/chat/completions"));
+        assert!(!is_deepseek_endpoint("https://api.deepseek.com.example.org"));
+        assert!(!is_deepseek_endpoint("https://example.com/api.deepseek.com"));
+    }
 }

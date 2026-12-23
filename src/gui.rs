@@ -1,4 +1,4 @@
-use crate::config::{ocs_config, Config};
+use crate::config::{is_deepseek_endpoint, ocs_config, Config};
 use crate::core::{self, api_key_configured, AppState};
 use eframe::egui;
 use std::net::SocketAddr;
@@ -485,11 +485,32 @@ impl TikuApp {
                 ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.api.model); ui.end_row();
                 ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.api.api_key_env); ui.end_row();
                 ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.api.timeout_ms).range(1000..=60000)); ui.end_row();
-                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.api.max_tokens).range(64..=8192)); ui.end_row();
+                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.api.max_tokens).range(64..=32768)); ui.end_row();
                 ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.api.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
+                ui.label("思考模式");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.config_edit.api.thinking_mode, "auto".to_string(), "自动");
+                    ui.selectable_value(&mut self.config_edit.api.thinking_mode, "enabled".to_string(), "开启");
+                    ui.selectable_value(&mut self.config_edit.api.thinking_mode, "disabled".to_string(), "关闭");
+                });
+                ui.end_row();
+                ui.label("思考强度");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.config_edit.api.reasoning_effort, "low".to_string(), "low");
+                    ui.selectable_value(&mut self.config_edit.api.reasoning_effort, "high".to_string(), "high");
+                    ui.selectable_value(&mut self.config_edit.api.reasoning_effort, "max".to_string(), "max");
+                });
+                ui.end_row();
             });
             let env_set = !self.config_edit.api.api_key_env.is_empty() && std::env::var(&self.config_edit.api.api_key_env).map(|v| !v.trim().is_empty()).unwrap_or(false);
             if env_set { ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "环境变量已设置，会优先于本机密钥"); }
+            if is_deepseek_endpoint(&self.config_edit.api.base_url)
+                && matches!(self.config_edit.api.model.trim().to_lowercase().as_str(), "deepseek-chat" | "deepseek-reasoner")
+            {
+                ui.colored_label(egui::Color32::from_rgb(224, 108, 108), "当前模型 ID 已被 DeepSeek 官方停用，请改为 deepseek-flash 或 deepseek-v4-pro。");
+            }
+            ui.small("DeepSeek 官方当前模型：deepseek-flash（默认，支持思考与视觉）/ deepseek-v4-pro（更强，仅文本）。");
+            ui.small("思考模式「自动」只对 DeepSeek 官方地址发送 thinking / reasoning_effort；使用第三方兼容地址时可手动开启。high 更准但更慢，思考模式下 temperature 不生效。");
             ui.small("API Key 不写入 config.json；在下方「密钥（本机加密）」区保存。");
             ui.add_space(6.0);
             ui.separator();
@@ -609,10 +630,24 @@ impl TikuApp {
                 ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.vision.model); ui.end_row();
                 ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.vision.api_key_env); ui.end_row();
                 ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.timeout_ms).range(1000..=60000)); ui.end_row();
-                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.max_tokens).range(64..=8192)); ui.end_row();
+                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.max_tokens).range(64..=32768)); ui.end_row();
                 ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
+                ui.label("思考模式");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.config_edit.vision.thinking_mode, "auto".to_string(), "自动");
+                    ui.selectable_value(&mut self.config_edit.vision.thinking_mode, "enabled".to_string(), "开启");
+                    ui.selectable_value(&mut self.config_edit.vision.thinking_mode, "disabled".to_string(), "关闭");
+                });
+                ui.end_row();
+                ui.label("思考强度");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.config_edit.vision.reasoning_effort, "low".to_string(), "low");
+                    ui.selectable_value(&mut self.config_edit.vision.reasoning_effort, "high".to_string(), "high");
+                    ui.selectable_value(&mut self.config_edit.vision.reasoning_effort, "max".to_string(), "max");
+                });
+                ui.end_row();
             });
-            ui.small("图片题在配置了 Vision 的 model 或 baseURL 时优先使用视觉模型；Vision Key 留空时回退到文本模型密钥。");
+            ui.small("图片题在配置了 Vision 的 model 或 baseURL 时优先使用视觉模型；留空则用文本模型（deepseek-flash 支持图片）。Vision Key 留空时回退到文本模型密钥。");
             ui.add_space(6.0);
             ui.separator();
 

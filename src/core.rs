@@ -1,5 +1,5 @@
-use crate::answer::{build_prompt, parse_answer, sha1_hex};
-use crate::config::{ApiConfig, Config};
+use crate::answer::{build_prompt, build_system_prompt, parse_answer, sha1_hex};
+use crate::config::{is_deepseek_endpoint, normalized_reasoning_effort, normalized_thinking_mode, ApiConfig, Config};
 use crate::secrets::{self, StoredSecrets};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
-pub const CACHE_VERSION: u32 = 3;
+pub const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -360,6 +360,7 @@ pub fn api_key_configured(config: &Config) -> bool {
     !get_api_key(&config.api, None).is_empty()
 }
 
+#[derive(Clone, Debug)]
 struct Provider {
     base_url: String,
     model: String,
@@ -367,18 +368,36 @@ struct Provider {
     timeout_ms: u64,
     max_tokens: u32,
     temperature: f32,
+    /// Some(true)=思考开启，Some(false)=显式关闭，None=不发送 DeepSeek 专有字段（兼容其他服务）。
+    thinking: Option<bool>,
+    reasoning_effort: String,
+}
+
+fn thinking_request(mode: &str, base_url: &str) -> Option<bool> {
+    match normalized_thinking_mode(mode) {
+        "enabled" => Some(true),
+        "disabled" => if is_deepseek_endpoint(base_url) { Some(false) } else { None },
+        _ => if is_deepseek_endpoint(base_url) { Some(true) } else { None },
+    }
 }
 
 fn provider_for(config: &Config, images: &[String]) -> Provider {
     let use_vision = !images.is_empty() && (!config.vision.model.is_empty() || !config.vision.base_url.is_empty());
     if use_vision {
+        let base_url = if config.vision.base_url.trim().is_empty() { config.api.base_url.clone() } else { config.vision.base_url.clone() };
+        let model = if config.vision.model.trim().is_empty() { config.api.model.clone() } else { config.vision.model.clone() };
+        let thinking_mode = if config.vision.thinking_mode.trim().is_empty() { &config.api.thinking_mode } else { &config.vision.thinking_mode };
+        let effort = if config.vision.reasoning_effort.trim().is_empty() { &config.api.reasoning_effort } else { &config.vision.reasoning_effort };
+        let thinking = thinking_request(thinking_mode, &base_url);
         Provider {
-            base_url: if config.vision.base_url.is_empty() { config.api.base_url.clone() } else { config.vision.base_url.clone() },
-            model: if config.vision.model.is_empty() { config.api.model.clone() } else { config.vision.model.clone() },
+            base_url,
+            model,
             api_key: vision_api_key(&config.vision, &config.api),
             timeout_ms: if config.vision.timeout_ms > 0 { config.vision.timeout_ms } else { config.api.timeout_ms },
             max_tokens: if config.vision.max_tokens > 0 { config.vision.max_tokens } else { config.api.max_tokens },
             temperature: if config.vision.temperature != 0.0 { config.vision.temperature } else { config.api.temperature },
+            thinking,
+            reasoning_effort: normalized_reasoning_effort(effort).to_string(),
         }
     } else {
         Provider {
@@ -388,6 +407,8 @@ fn provider_for(config: &Config, images: &[String]) -> Provider {
             timeout_ms: config.api.timeout_ms,
             max_tokens: config.api.max_tokens,
             temperature: config.api.temperature,
+            thinking: thinking_request(&config.api.thinking_mode, &config.api.base_url),
+            reasoning_effort: normalized_reasoning_effort(&config.api.reasoning_effort).to_string(),
         }
     }
 }
@@ -398,6 +419,9 @@ struct LlmResult {
     completion_tokens: u64,
     total_tokens: u64,
     model: String,
+    finish_reason: String,
+    reasoning_tokens: u64,
+    thinking: bool,
     latency_ms: u64,
 }
 
@@ -415,13 +439,26 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
         for img in images { arr.push(json!({"type": "image_url", "image_url": {"url": img}})); }
         Value::Array(arr)
     };
-    let body = json!({
+    let mut body = json!({
         "model": p.model,
-        "messages": [{"role": "user", "content": content}],
+        "messages": [
+            {"role": "system", "content": build_system_prompt()},
+            {"role": "user", "content": content}
+        ],
         "temperature": p.temperature,
         "max_tokens": p.max_tokens,
         "stream": false
     });
+    match p.thinking {
+        Some(true) => {
+            body["thinking"] = json!({"type": "enabled"});
+            body["reasoning_effort"] = json!(p.reasoning_effort);
+        }
+        Some(false) => {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        None => {}
+    }
     let started = Instant::now();
     let resp = state.http.post(&url)
         .header("Authorization", format!("Bearer {}", p.api_key))
@@ -447,20 +484,59 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
         let msg: String = msg.chars().take(300).collect();
         return Err(redact(&format!("api-{}: {}", status.as_u16(), msg), &p.api_key));
     }
-    let content_text = json.get("choices").and_then(|c| c.get(0))
-        .and_then(|c| c.get("message")).and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str()).unwrap_or("");
-    if content_text.trim().is_empty() { return Err("empty-response".to_string()); }
+    let choice = json.get("choices").and_then(|c| c.get(0));
+    let message = choice.and_then(|c| c.get("message"));
+    let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let content_text = message.and_then(|m| m.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+    let response_model = json.get("model").and_then(|v| v.as_str()).unwrap_or(&p.model).to_string();
+    if finish_reason == "length" {
+        return Err(format!("truncated-response: maxTokens={}，请提高 maxTokens 或降低思考强度", p.max_tokens));
+    }
+    if content_text.trim().is_empty() {
+        let reasoning_only = message.and_then(|m| m.get("reasoning_content"))
+            .and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        return Err(if reasoning_only {
+            "empty-response: reasoning-only（请提高 maxTokens 或降低思考强度）".to_string()
+        } else if finish_reason.is_empty() {
+            "empty-response".to_string()
+        } else {
+            format!("empty-response: finish={finish_reason}")
+        });
+    }
     let usage = json.get("usage").cloned().unwrap_or(Value::Null);
     let prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     let completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     let total_tokens = usage.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(prompt_tokens + completion_tokens);
-    Ok(LlmResult { text: content_text.to_string(), prompt_tokens, completion_tokens, total_tokens, model: p.model, latency_ms: started.elapsed().as_millis() as u64 })
+    let reasoning_tokens = usage.pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("reasoning_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    Ok(LlmResult {
+        text: content_text.to_string(),
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        model: response_model,
+        finish_reason,
+        reasoning_tokens,
+        thinking: p.thinking == Some(true),
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
-fn cache_key(title: &str, options: &[String], qtype: &str, images: &[String], model: &str) -> String {
+fn cache_key(title: &str, options: &[String], qtype: &str, images: &[String], provider: &Provider) -> String {
     let imgs: Vec<String> = images.iter().map(|u| sha1_hex(u)).collect();
-    let payload = json!({"v": CACHE_VERSION, "title": title, "options": options, "type": qtype, "images": imgs, "model": model});
+    let payload = json!({
+        "v": CACHE_VERSION,
+        "title": title,
+        "options": options,
+        "type": qtype,
+        "images": imgs,
+        "baseURL": provider.base_url,
+        "model": provider.model,
+        "thinking": provider.thinking,
+        "reasoningEffort": provider.reasoning_effort
+    });
     sha1_hex(&payload.to_string())
 }
 
@@ -505,7 +581,7 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
     }
     let config = { let data = state.data.lock().unwrap(); data.config.clone() };
     let provider = provider_for(&config, &images);
-    let ckey = cache_key(&title, &options, &qtype, &images, &provider.model);
+    let ckey = cache_key(&title, &options, &qtype, &images, &provider);
     {
         let mut data = state.data.lock().unwrap();
         if config.cache.enabled {
@@ -552,7 +628,7 @@ pub async fn handle_query(state: &AppState, title: String, options: Vec<String>,
                     let _ = state.save_cache(&data);
                     let _ = state.save_review(&data);
                 }
-                state.log_event("info", "hit", json!({"title": preview(&title, 80), "type": qtype, "answer": preview(&a, 120), "model": llm.model, "latencyMs": llm.latency_ms, "tokens": llm.total_tokens, "images": images.len()}));
+                state.log_event("info", "hit", json!({"title": preview(&title, 80), "type": qtype, "answer": preview(&a, 120), "model": llm.model, "finish": llm.finish_reason, "thinking": llm.thinking, "reasoningTokens": llm.reasoning_tokens, "latencyMs": llm.latency_ms, "tokens": llm.total_tokens, "images": images.len()}));
                 json!({"code": 1, "q": title, "a": a})
             }
             None => {
@@ -634,5 +710,53 @@ mod log_time_tests {
         assert!(ts.ends_with("+08:00"));
         let drift = (Utc::now() - parsed.with_timezone(&Utc)).num_seconds().abs();
         assert!(drift <= 5, "timestamp should be close to current UTC time, drift={drift}s");
+    }
+
+    #[test]
+    fn official_deepseek_default_enables_thinking() {
+        let p = provider_for(&Config::default(), &[]);
+        assert_eq!(p.model, "deepseek-flash");
+        assert_eq!(p.thinking, Some(true));
+        assert_eq!(p.reasoning_effort, "high");
+    }
+
+    #[test]
+    fn custom_provider_omits_deepseek_fields_by_default() {
+        let mut cfg = Config::default();
+        cfg.api.base_url = "https://example.com/v1".to_string();
+        cfg.api.model = "some-model".to_string();
+        let p = provider_for(&cfg, &[]);
+        assert_eq!(p.thinking, None);
+    }
+
+    #[test]
+    fn explicit_thinking_controls_override_auto() {
+        let mut cfg = Config::default();
+        cfg.api.thinking_mode = "disabled".to_string();
+        assert_eq!(provider_for(&cfg, &[]).thinking, Some(false));
+
+        cfg.api.base_url = "https://example.com/v1".to_string();
+        cfg.api.thinking_mode = "enabled".to_string();
+        cfg.api.reasoning_effort = "max".to_string();
+        let p = provider_for(&cfg, &[]);
+        assert_eq!(p.thinking, Some(true));
+        assert_eq!(p.reasoning_effort, "max");
+    }
+
+    #[test]
+    fn cache_key_includes_thinking_settings() {
+        let cfg = Config::default();
+        let p1 = provider_for(&cfg, &[]);
+        let k1 = cache_key("题干", &vec!["甲".to_string()], "single", &[], &p1);
+        let mut cfg2 = cfg.clone();
+        cfg2.api.reasoning_effort = "low".to_string();
+        let p2 = provider_for(&cfg2, &[]);
+        let k2 = cache_key("题干", &vec!["甲".to_string()], "single", &[], &p2);
+        assert_ne!(k1, k2);
+        let mut cfg3 = cfg.clone();
+        cfg3.api.thinking_mode = "disabled".to_string();
+        let p3 = provider_for(&cfg3, &[]);
+        let k3 = cache_key("题干", &vec!["甲".to_string()], "single", &[], &p3);
+        assert_ne!(k1, k3);
     }
 }

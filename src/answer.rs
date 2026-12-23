@@ -132,6 +132,25 @@ pub fn plan_for(qtype: &str, options: &[String], title: &str) -> Plan {
     Plan { kind: "essay", blanks: 0 }
 }
 
+/// 系统提示独立于题目，放在 system 消息中；思考模式会把推理写进 reasoning_content，
+/// 最终 content 只需要严格 JSON。
+pub fn build_system_prompt() -> &'static str {
+    "你是一名严谨的考试答题助手。请仔细审题，逐项分析选项，必要时验算，再给出最终答案。最终只输出题目要求的 JSON，不要输出思考过程、解释、Markdown 或代码块。"
+}
+
+/// OCS 传入的 options 往往已带 "A. " 前缀；提示词里会重新编号，这里只去掉旧标签，避免出现 "A. A. xxx"。
+fn without_option_label(option: &str) -> &str {
+    let t = option.trim();
+    let mut it = t.char_indices();
+    let Some((_, first)) = it.next() else { return t; };
+    if !first.is_ascii_alphabetic() { return t; }
+    let Some((idx, second)) = it.next() else { return t; };
+    if matches!(second, '.' | '．' | '、' | ')' | '）' | ':' | '：') || second.is_whitespace() {
+        return t[idx + second.len_utf8()..].trim_start();
+    }
+    t
+}
+
 pub fn build_prompt(title: &str, options: &[String], qtype: &str, has_images: bool) -> String {
     let plan = plan_for(qtype, options, title);
     let label = match plan.kind {
@@ -142,34 +161,47 @@ pub fn build_prompt(title: &str, options: &[String], qtype: &str, has_images: bo
         _ => "问答题/简答题",
     };
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("请解答下面的{}，只输出 JSON，不要输出解释或代码块。", label));
+    lines.push(format!("请解答下面的{}。", label));
+    lines.push("只输出一个 JSON 对象，不要输出解释、推理过程、Markdown 或代码块。".to_string());
     lines.push(String::new());
     lines.push(format!("题目：{}", title));
     if !options.is_empty() {
         lines.push("选项：".to_string());
         for (i, o) in options.iter().enumerate() {
             let letter = LETTERS.chars().nth(i).unwrap_or('?');
-            lines.push(format!("{}. {}", letter, o));
+            lines.push(format!("{}. {}", letter, without_option_label(o)));
         }
     }
     lines.push(String::new());
-    lines.push("输出格式（只输出一个 JSON 对象）：".to_string());
+    lines.push("输出 JSON 格式：".to_string());
     match plan.kind {
-        "single" => lines.push("{\"a\":\"B\"}  // 填一个选项字母".to_string()),
-        "multiple" => lines.push("{\"a\":[\"A\",\"C\"]}  // 填所有正确选项字母".to_string()),
-        "judgement" => lines.push("{\"a\":\"对\"} 或 {\"a\":\"错\"}".to_string()),
-        "fill_multi" => {
-            lines.push(format!("{{\"a\":[\"第一空答案\",\"第二空答案\"]}}  // 按空的先后顺序，数组长度必须等于 {}", plan.blanks));
-            lines.push(format!("题目共有 {} 个空，请给出 {} 个答案。", plan.blanks, plan.blanks));
+        "single" => {
+            lines.push("{\"a\":\"B\"}".to_string());
+            lines.push("其中 a 为一个选项字母（A/B/C/...），只选最符合题意的一个。".to_string());
         }
-        "fill_single" => lines.push("{\"a\":\"这一空的答案\"}  // 只给一个字符串".to_string()),
-        _ => lines.push("{\"a\":\"完整答案\"}  // 把全部答案写在一个字符串里，不要拆成多个数组元素；多小问用换行分隔".to_string()),
+        "multiple" => {
+            lines.push("{\"a\":[\"A\",\"C\"]}".to_string());
+            lines.push("其中 a 为所有正确选项字母组成的数组；即使只有一个正确选项也要用数组。".to_string());
+        }
+        "judgement" => {
+            lines.push("{\"a\":\"对\"} 或 {\"a\":\"错\"}".to_string());
+            lines.push("其中 a 只能为“对”或“错”。".to_string());
+        }
+        "fill_multi" => {
+            lines.push("{\"a\":[\"第一空答案\",\"第二空答案\"]}".to_string());
+            lines.push(format!("题目共有 {} 个空，请给出 {} 个答案。", plan.blanks, plan.blanks));
+            lines.push("按空的先后顺序填入数组，数组长度必须与空数相同。".to_string());
+        }
+        "fill_single" => {
+            lines.push("{\"a\":\"这一空的答案\"}".to_string());
+            lines.push("只给一个字符串。".to_string());
+        }
+        _ => {
+            lines.push("{\"a\":\"完整答案\"}".to_string());
+            lines.push("把全部答案写在一个字符串里，不要拆成多个数组元素；多小问用换行分隔。".to_string());
+        }
     }
-    if plan.kind == "essay" || plan.kind == "fill_single" || plan.kind == "fill_multi" {
-        lines.push("不要输出 null；即使不确定也要给出最可能的答案。".to_string());
-    } else {
-        lines.push("无法确定时输出 {\"a\":null}。".to_string());
-    }
+    lines.push("不要输出 null；即使不确定也要给出最可能的答案。".to_string());
     if has_images { lines.push("题目附带了图片，请结合图片内容作答。".to_string()); }
     lines.join("\n")
 }
@@ -476,11 +508,31 @@ mod tests {
         let p = build_prompt("题干", &opts(&["甲", "乙"]), "single", false);
         assert!(p.contains("A. 甲"));
         assert!(p.contains("{\"a\":\"B\"}"));
+        assert!(!p.contains("//"));
+        assert!(!p.contains("null。") && p.contains("不要输出 null"));
         let e = build_prompt("简述题", &[], "completion", false);
         assert!(e.contains("问答题/简答题"));
         assert!(e.contains("完整答案"));
         let m = build_prompt("____和____", &[], "completion", false);
         assert!(m.contains("2 个空"));
+    }
+
+    #[test]
+    fn prompt_strips_prelabelled_options_once() {
+        let p = build_prompt("题干", &opts(&["A. 甲", "B、乙", "C）丙"]), "single", false);
+        assert!(p.contains("A. 甲"));
+        assert!(p.contains("B. 乙"));
+        assert!(p.contains("C. 丙"));
+        assert!(!p.contains("A. A."));
+        assert!(!p.contains("B. B"));
+        assert!(!p.contains("C. C"));
+    }
+
+    #[test]
+    fn system_prompt_requires_json_only() {
+        let s = build_system_prompt();
+        assert!(s.contains("JSON"));
+        assert!(s.contains("不要输出思考过程"));
     }
 
     #[test]
