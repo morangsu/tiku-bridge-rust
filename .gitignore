@@ -1,0 +1,20 @@
+# ===== 本机配置 / 密钥 / 数据（绝不提交）=====
+config.json
+dist/config.json
+secrets.bin
+data/
+dist/data/
+*.log
+cache.json
+review.json
+.env
+.env.*
+
+# ===== 构建产物 / 临时文件 =====
+target/
+dist/*.exe
+*.pdb
+*.zip
+.tmp-*
+.tmp/
+.DS_Store

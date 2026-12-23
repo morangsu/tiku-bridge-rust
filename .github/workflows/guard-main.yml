@@ -1,0 +1,49 @@
+name: guard-main
+
+# main 只接受来自 pending 的 PR；直推 main 或其它来源分支都会标红。
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guard-main:
+    name: guard-main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            if (context.eventName === 'pull_request') {
+              const pr = context.payload.pull_request;
+              if (pr.head.ref !== 'pending') {
+                core.setFailed(`PR #${pr.number} 的来源分支是 ${pr.head.ref}，约定只接受 pending → main。`);
+                return;
+              }
+              core.info(`OK：PR #${pr.number} 来自 pending`);
+              return;
+            }
+
+            const sha = context.payload.head_commit?.id ?? context.sha;
+            const { owner, repo } = context.repo;
+            const prs = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner, repo, commit_sha: sha,
+            });
+            if (prs.data.length === 0) {
+              core.setFailed(`直推 main：${sha} 没有关联 PR。请先在 pending 上提交，再用 PR 合并到 main。`);
+              return;
+            }
+            const fromPending = prs.data.filter((p) => p.head?.ref === 'pending');
+            if (fromPending.length === 0) {
+              const refs = prs.data.map((p) => `#${p.number}:${p.head?.ref}`).join(', ');
+              core.setFailed(`合并来源不是 pending（${refs}）。约定：pending → PR → main。`);
+              return;
+            }
+            core.info(`OK：来自 PR ${fromPending.map((p) => '#' + p.number).join(', ')}（pending → main）`);

@@ -1,0 +1,71 @@
+name: Release
+
+# 推送 v* 标签时自动测试、构建 Windows exe 并创建 GitHub Release。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build-release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $name = "Tiku-Bridge-Rust-$tag-windows-x64"
+          $out = "release/$name"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item target/release/Tiku-Bridge-Rust.exe "$out/Tiku-Bridge.exe"
+          Copy-Item config.example.json "$out/config.example.json"
+          Copy-Item dist/start.vbs "$out/start.vbs"
+          Copy-Item dist/start.cmd "$out/start.cmd"
+          Copy-Item dist/copy-ocs.cmd "$out/copy-ocs.cmd"
+          Copy-Item dist/ocs-config.json "$out/ocs-config.json"
+          Copy-Item README.md "$out/README.md"
+          $zip = "release/$name.zip"
+          Compress-Archive -Path "$out/*" -DestinationPath $zip -Force
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "$out/Tiku-Bridge.exe" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$zipHash  $name.zip"
+            "$exeHash  Tiku-Bridge.exe"
+          ) | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $name = "Tiku-Bridge-Rust-$env:TAG-windows-x64"
+          $ghArgs = @(
+            $env:TAG,
+            "release/$name.zip",
+            "release/$name/Tiku-Bridge.exe",
+            "release/SHA256SUMS.txt",
+            "--repo", "${{ github.repository }}",
+            "--title", "Tiku-Bridge-Rust $env:TAG",
+            "--generate-notes",
+            "--verify-tag"
+          )
+          gh release create @ghArgs

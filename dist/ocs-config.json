@@ -1,0 +1,17 @@
+[
+  {
+    "name": "本地AI桥接",
+    "homepage": "http://127.0.0.1:8321",
+    "url": "http://127.0.0.1:8321/query",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
+    "contentType": "json",
+    "data": {
+      "title": "${title}",
+      "options": "${options}",
+      "type": "${type}",
+      "images": { "handler": "return (env) => env.images" }
+    },
+    "handler": "return (res) => res.code===1 ? [res.q, res.a] : undefined"
+  }
+]

@@ -1,0 +1,588 @@
+use crate::config::{ocs_config, Config};
+use crate::core::{self, api_key_configured, AppState};
+use eframe::egui;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab { Status, Review, Config }
+
+pub struct ServerHandle {
+    running: bool,
+    port: u16,
+    shutdown: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+    error: Option<String>,
+}
+
+pub struct TikuApp {
+    runtime: Arc<Runtime>,
+    state: Arc<AppState>,
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    tab: Tab,
+    config_edit: Config,
+    status_msg: String,
+    server: ServerHandle,
+    selected_review: Option<String>,
+    review_input: String,
+    only_pending: bool,
+    key_input: String,
+    vision_key_input: String,
+    passphrase_input: String,
+    use_passphrase: bool,
+    unlock_input: String,
+}
+
+fn fmt_uptime(sec: u64) -> String {
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let s = sec % 60;
+    if h > 0 { format!("{}h{}m", h, m) } else if m > 0 { format!("{}m{}s", m, s) } else { format!("{}s", s) }
+}
+
+/// 以管理员身份启动当前 exe 的 `--tpm-init` 辅助模式，等待其完成。
+/// 仅首次在“普通用户不能创建 TPM 密钥”的机器上需要 UAC。
+#[cfg(windows)]
+fn run_tpm_init_elevated() -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("获取 exe 路径失败: {e}"))?;
+    let result_path = std::env::temp_dir().join(format!(
+        "tiku-tpm-init-{}-{}.txt",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let params = format!("--tpm-init --tpm-init-result \"{}\"", result_path.display());
+    let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let exe_w = wide(exe.as_os_str());
+    let params_w = wide(OsStr::new(&params));
+    let verb_w = wide(OsStr::new("runas"));
+
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+        if com.is_ok() { unsafe { CoUninitialize(); } }
+        let code = e.code().0 as u32;
+        if (code & 0xFFFF) == ERROR_CANCELLED.0 {
+            return Err("已取消管理员授权".to_string());
+        }
+        return Err(format!("UAC 启动失败: {e}"));
+    }
+    let mut exit_code = 0u32;
+    unsafe {
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    if com.is_ok() { unsafe { CoUninitialize(); } }
+
+    let text = std::fs::read_to_string(&result_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&result_path);
+    if exit_code == 0 && text.starts_with("OK") {
+        Ok(())
+    } else {
+        let detail = text.strip_prefix("ERR:").unwrap_or(&text).trim();
+        if detail.is_empty() {
+            Err(format!("管理员初始化失败（退出码 {}）", exit_code))
+        } else {
+            Err(detail.to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_tpm_init_elevated() -> Result<(), String> { Err("仅支持 Windows".to_string()) }
+
+fn setup_fonts(ctx: &egui::Context) {
+    let candidates = ["C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\Deng.ttf", "C:\\Windows\\Fonts\\msyh.ttc"];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("cjk".to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "cjk".to_string());
+            fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "cjk".to_string());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+impl TikuApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, runtime: Arc<Runtime>, state: Arc<AppState>, config_path: PathBuf, data_dir: PathBuf, config: Config) -> Self {
+        let fonts_start = std::time::Instant::now();
+        setup_fonts(&cc.egui_ctx);
+        state.log_event("info", "setup-fonts", serde_json::json!({"ms": fonts_start.elapsed().as_millis() as u64}));
+        let start_tab = match std::env::var("TIKU_START_TAB").ok().as_deref() {
+            Some("config") => Tab::Config,
+            Some("review") => Tab::Review,
+            _ => Tab::Status,
+        };
+        let port = config.port;
+        let mut app = Self {
+            runtime,
+            state,
+            config_path,
+            data_dir,
+            tab: start_tab,
+            config_edit: config,
+            status_msg: String::new(),
+            server: ServerHandle { running: false, port, shutdown: None, join: None, error: None },
+            selected_review: None,
+            review_input: String::new(),
+            only_pending: true,
+            key_input: String::new(),
+            vision_key_input: String::new(),
+            passphrase_input: String::new(),
+            use_passphrase: false,
+            unlock_input: String::new(),
+        };
+        app.start_server();
+        app
+    }
+
+    fn start_server(&mut self) {
+        if self.server.running { return; }
+        let bind_start = std::time::Instant::now();
+        let config = { let d = self.state.data.lock().unwrap(); d.config.clone() };
+        let host = if config.host.trim().is_empty() { "127.0.0.1".to_string() } else { config.host.clone() };
+        let addr_str = format!("{}:{}", host, config.port);
+        let addr: SocketAddr = match addr_str.parse() {
+            Ok(a) => a,
+            Err(e) => { self.server.error = Some(format!("地址无效 {}: {}", addr_str, e)); return; }
+        };
+        let listener = match self.runtime.block_on(async { tokio::net::TcpListener::bind(addr).await }) {
+            Ok(l) => l,
+            Err(e) => { self.server.error = Some(format!("端口 {} 绑定失败: {}", config.port, e)); self.server.running = false; return; }
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        let state = self.state.clone();
+        let join = self.runtime.spawn(async move {
+            let app = crate::server::router(state);
+            let _ = axum::serve(listener, app).with_graceful_shutdown(async move { let _ = rx.await; }).await;
+        });
+        self.server.running = true;
+        self.server.port = config.port;
+        self.server.shutdown = Some(tx);
+        self.server.join = Some(join);
+        self.server.error = None;
+        self.state.log_event("info", "server-start", serde_json::json!({"port": config.port, "bindMs": bind_start.elapsed().as_millis() as u64}));
+        self.status_msg = format!("服务已启动: http://{}:{}", host, config.port);
+    }
+
+    fn stop_server(&mut self) {
+        if let Some(tx) = self.server.shutdown.take() { let _ = tx.send(()); }
+        self.server.running = false;
+        self.server.join = None;
+        self.runtime.block_on(async { tokio::time::sleep(Duration::from_millis(150)).await; });
+        self.state.log_event("info", "server-stop", serde_json::json!({}));
+        self.status_msg = "服务已停止".to_string();
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Tiku-Bridge");
+            ui.separator();
+            let (text, color) = if self.server.running {
+                (format!("服务运行中 :{}", self.server.port), egui::Color32::from_rgb(78, 201, 160))
+            } else {
+                ("服务已停止".to_string(), egui::Color32::from_rgb(224, 108, 108))
+            };
+            ui.colored_label(color, text);
+            if self.server.running {
+                if ui.button("停止").clicked() { self.stop_server(); }
+            } else {
+                if ui.button("启动").clicked() { self.start_server(); }
+            }
+            if ui.button("复制 OCS 配置").clicked() {
+                let port = { let d = self.state.data.lock().unwrap(); d.config.port };
+                ui.ctx().copy_text(ocs_config(port));
+                self.status_msg = "已复制 OCS 配置到剪贴板".to_string();
+            }
+            if let Some(err) = &self.server.error {
+                ui.colored_label(egui::Color32::from_rgb(224, 108, 108), err);
+            }
+        });
+    }
+
+    fn status_tab(&mut self, ui: &mut egui::Ui) {
+        let (config, stats, cache_len, pending, total_review, logs, uptime_sec) = {
+            let d = self.state.data.lock().unwrap();
+            let pending = d.review.items.values().filter(|x| x.manual_answer.is_none() && !x.resolved).count();
+            (d.config.clone(), d.stats.clone(), d.cache.len(), pending, d.review.items.len(), d.logs.iter().cloned().collect::<Vec<_>>(), d.started_at.elapsed().as_secs())
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(format!("模型: {}", config.api.model));
+                ui.label(format!("Key: {}", if api_key_configured(&config) { "已配置" } else { "未配置" }));
+                ui.label(format!("缓存: {}", if config.cache.enabled { format!("{} 条", cache_len) } else { "关闭".to_string() }));
+                ui.label(format!("复核: {} 待处理 / {} 总计", pending, total_review));
+            });
+            ui.vertical(|ui| {
+                ui.label(format!("查询: {}", stats.queries));
+                ui.label(format!("成功: {}（API {} / 缓存 {} / 人工 {}）", stats.hits, stats.api_hits, stats.cached, stats.manual));
+                ui.label(format!("失败: {}", stats.failures));
+                ui.label(format!("Tokens: {} / {}", stats.tokens_in, stats.tokens_out));
+                ui.label(format!("运行时长: {}", fmt_uptime(uptime_sec)));
+                let avg = if stats.api_hits > 0 { stats.total_latency_ms / stats.api_hits } else { 0 };
+                ui.label(format!("平均延迟: {} ms", avg));
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("清空缓存").clicked() {
+                match core::clear_cache(&self.state) { Ok(_) => self.status_msg = "缓存已清空".to_string(), Err(e) => self.status_msg = format!("清空失败: {}", e) }
+            }
+        });
+        ui.separator();
+        ui.label("最近日志");
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            for entry in &logs {
+                let extra = if entry.extra.is_empty() { String::new() } else { format!(" {}", serde_json::to_string(&entry.extra).unwrap_or_default()) };
+                ui.monospace(format!("[{}] {} {} {}", entry.ts, entry.level, entry.msg, extra));
+            }
+        });
+    }
+
+    fn review_tab(&mut self, ui: &mut egui::Ui) {
+        let items = {
+            let d = self.state.data.lock().unwrap();
+            let mut v: Vec<_> = d.review.items.values().cloned().collect();
+            v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            v
+        };
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.only_pending, "只看待处理");
+            ui.label(format!("共 {} 条", items.len()));
+        });
+        ui.separator();
+        egui::Panel::left("review_list").resizable(true).default_size(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for it in &items {
+                    if self.only_pending && (it.manual_answer.is_some() || it.resolved) { continue; }
+                    let label = format!("{} [{}]", it.title.chars().take(28).collect::<String>(), it.qtype);
+                    let selected = self.selected_review.as_deref() == Some(it.hash.as_str());
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.selected_review = Some(it.hash.clone());
+                        self.review_input = it.manual_answer.clone().unwrap_or_default();
+                    }
+                }
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            let selected = self.selected_review.clone();
+            if let Some(hash) = selected {
+                if let Some(it) = items.iter().find(|x| x.hash == hash) {
+                    ui.heading(it.title.chars().take(60).collect::<String>());
+                    ui.label(format!("类型: {}  原因: {}", it.qtype, it.reason.clone().unwrap_or_default()));
+                    if !it.options.is_empty() {
+                        ui.label("选项（点击可填入输入框）:");
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, opt) in it.options.iter().enumerate() {
+                                let letter = (b'A' + i as u8) as char;
+                                if ui.button(format!("{}. {}", letter, opt)).clicked() {
+                                    self.review_input = opt.clone();
+                                }
+                            }
+                        });
+                    }
+                    ui.label("人工答案（字母/选项文本；填空可填 JSON 数组）:");
+                    ui.add(egui::TextEdit::multiline(&mut self.review_input).desired_rows(4).desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        if ui.button("保存人工答案").clicked() {
+                            match core::manual_save(&self.state, &hash, &self.review_input) {
+                                Ok(a) => { self.status_msg = format!("已保存: {}", a); }
+                                Err(e) => { self.status_msg = format!("保存失败: {}", e); }
+                            }
+                        }
+                        if ui.button("清除人工答案").clicked() {
+                            match core::manual_clear(&self.state, &hash) {
+                                Ok(_) => { self.status_msg = "已清除".to_string(); self.review_input.clear(); }
+                                Err(e) => self.status_msg = format!("失败: {}", e),
+                            }
+                        }
+                        if ui.button("删除记录").clicked() {
+                            match core::review_delete(&self.state, &hash) {
+                                Ok(_) => { self.selected_review = None; self.status_msg = "已删除".to_string(); }
+                                Err(e) => self.status_msg = format!("失败: {}", e),
+                            }
+                        }
+                    });
+                }
+            } else {
+                ui.label("从左侧选择一条复核记录");
+            }
+        });
+    }
+
+    fn config_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("API");
+            egui::Grid::new("api_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("baseURL"); ui.text_edit_singleline(&mut self.config_edit.api.base_url); ui.end_row();
+                ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.api.model); ui.end_row();
+                ui.label("apiKey"); ui.label("（在下方「密钥」区单独加密保存，不写入 config.json）"); ui.end_row();
+                ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.api.api_key_env); ui.end_row();
+                ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.api.timeout_ms).range(1000..=60000)); ui.end_row();
+                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.api.max_tokens).range(64..=8192)); ui.end_row();
+                ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.api.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
+            });
+            let env_set = !self.config_edit.api.api_key_env.is_empty() && std::env::var(&self.config_edit.api.api_key_env).map(|v| !v.trim().is_empty()).unwrap_or(false);
+            if env_set { ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "环境变量已设置，会优先于 apiKey 字段"); }
+            ui.separator();
+            ui.heading("密钥（本机加密）");
+            let sstatus = self.state.secret_status();
+            let scheme_label = match sstatus.scheme.as_str() {
+                "tpm-rsa-oaep-sha256" => "TPM 硬件加密",
+                "dpapi-user" => "DPAPI 降级（本机用户）",
+                "" => "-",
+                other => other,
+            };
+            ui.label(format!("状态: {} | 方案: {} | 启动口令: {}", if sstatus.exists { if sstatus.unlocked { "已配置并解锁" } else { "已配置但未解锁" } } else { "未配置" }, scheme_label, if sstatus.passphrase { "已启用" } else { "未启用" }));
+            if let Some(err) = &sstatus.error { ui.colored_label(egui::Color32::from_rgb(224, 108, 108), format!("提示: {err}")); }
+            if let Some(err) = &sstatus.tpm_error {
+                ui.colored_label(egui::Color32::from_rgb(224, 176, 80), format!("TPM 未使用（已降级 DPAPI）: {err}"));
+                if err.contains("80090030") {
+                    ui.small("0x80090030 = NTE_DEVICE_NOT_READY：Windows 的 TPM 加密提供程序当前未就绪。\n请直接从资源管理器双击 exe 运行（不要通过受限终端/服务）。\n并在管理员 PowerShell 检查 Get-Tpm 的 TpmReady / RestartPending。");
+                } else if err.contains("80090010") {
+                    ui.small("0x80090010 = NTE_PERM：上次保存时 TPM 密钥尚未创建（创建密钥需要管理员权限一次）。\n点「初始化 TPM（管理员）」授权一次；成功后重新保存密钥即可切换为 TPM。");
+                }
+            }
+            if sstatus.exists && !sstatus.unlocked {
+                ui.horizontal(|ui| {
+                    ui.label("启动口令");
+                    ui.add(egui::TextEdit::singleline(&mut self.unlock_input).password(true));
+                    if ui.button("解锁").clicked() {
+                        let pw = self.unlock_input.clone();
+                        match self.state.unlock_secrets(Some(&pw)) {
+                            Ok(_) => { self.status_msg = "已解锁密钥".to_string(); self.unlock_input.clear(); }
+                            Err(e) => self.status_msg = format!("解锁失败: {e}"),
+                        }
+                    }
+                });
+            }
+            egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("API Key");
+                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("留空表示不修改"));
+                ui.end_row();
+                ui.label("Vision Key");
+                ui.add(egui::TextEdit::singleline(&mut self.vision_key_input).password(true).hint_text("可选，留空表示不修改"));
+                ui.end_row();
+                ui.label("启用启动口令");
+                ui.checkbox(&mut self.use_passphrase, "启用");
+                ui.end_row();
+                ui.label("启动口令");
+                ui.add_enabled(self.use_passphrase, egui::TextEdit::singleline(&mut self.passphrase_input).password(true).hint_text("启用后每次启动需输入"));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if ui.button("保存密钥（本机加密）").clicked() {
+                    let sstatus2 = self.state.secret_status();
+                    let (mem_api, mem_vis) = if sstatus2.exists && sstatus2.unlocked {
+                        // 已解锁时，未输入新 key 的字段沿用内存中的原值
+                        let d = self.state.data.lock().unwrap();
+                        (d.config.api.api_key.clone(), d.config.vision.api_key.clone())
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    if self.key_input.trim().is_empty() && mem_api.trim().is_empty() {
+                        self.status_msg = "请先输入 API Key（或先解锁已有密钥）".to_string();
+                    } else if self.use_passphrase && self.passphrase_input.is_empty() {
+                        self.status_msg = "已勾选启用启动口令，请输入口令".to_string();
+                    } else {
+                        let api = if !self.key_input.is_empty() { self.key_input.clone() } else { mem_api };
+                        let vis = if !self.vision_key_input.is_empty() { self.vision_key_input.clone() } else { mem_vis };
+                        let pass = if self.use_passphrase { Some(self.passphrase_input.as_str()) } else { None };
+                        match self.state.save_secrets(&api, &vis, pass) {
+                            Ok(outcome) => {
+                                self.status_msg = match &outcome.tpm_error {
+                                    Some(err) if err.contains("0x80090010") => format!("密钥已保存（{}）；TPM 密钥尚未初始化，已降级 DPAPI。请点「初始化 TPM（管理员）」后重新保存。", outcome.scheme),
+                                    Some(err) => format!("密钥已保存（{}）；TPM 不可用，已降级 DPAPI: {err}", outcome.scheme),
+                                    None => format!("密钥已加密保存（{}）", outcome.scheme),
+                                };
+                                self.key_input.clear(); self.vision_key_input.clear(); self.passphrase_input.clear();
+                            }
+                            Err(e) => self.status_msg = format!("保存密钥失败: {e}"),
+                        }
+                    }
+                }
+                if ui.button("重置密钥").clicked() {
+                    match self.state.reset_secrets() {
+                        Ok(_) => self.status_msg = "已重置本机密钥".to_string(),
+                        Err(e) => self.status_msg = format!("重置失败: {e}"),
+                    }
+                }
+                if ui.button("测试 TPM").clicked() {
+                    match crate::secrets::tpm_selftest() {
+                        Ok(_) => self.status_msg = "TPM 自检成功：当前可用的 TPM 硬件加密".to_string(),
+                        Err(e) if e.contains("0x80090010") => self.status_msg = format!("TPM 密钥尚未初始化（{}）；请点「初始化 TPM（管理员）」", e),
+                        Err(e) => self.status_msg = format!("TPM 自检失败: {e}"),
+                    }
+                }
+                if ui.button("初始化 TPM（管理员）").on_hover_text("首次创建 TPM 密钥需要管理员权限一次；之后普通启动即可使用").clicked() {
+                    match crate::secrets::tpm_selftest() {
+                        Ok(_) => self.status_msg = "TPM 已可用，无需初始化".to_string(),
+                        Err(e) if !e.contains("0x80090010") => self.status_msg = format!("当前不是权限不足，无需管理员初始化: {e}"),
+                        Err(_) => match run_tpm_init_elevated() {
+                            Ok(()) => match crate::secrets::tpm_selftest() {
+                                Ok(_) => self.status_msg = "TPM 密钥初始化成功，当前可用；请再点一次「保存密钥（本机加密）」把密钥切换到 TPM".to_string(),
+                                Err(e2) => self.status_msg = format!("管理员初始化成功，但普通权限仍无法使用 TPM: {e2}"),
+                            },
+                            Err(e) => self.status_msg = format!("TPM 初始化失败: {e}"),
+                        },
+                    }
+                }
+            });
+            ui.separator();
+            ui.heading("Vision");
+            egui::Grid::new("vision_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("baseURL"); ui.text_edit_singleline(&mut self.config_edit.vision.base_url); ui.end_row();
+                ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.vision.model); ui.end_row();
+                ui.label("apiKey"); ui.label("（在下方「密钥」区单独加密保存）"); ui.end_row();
+                ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.vision.api_key_env); ui.end_row();
+            });
+            ui.separator();
+            ui.heading("服务");
+            egui::Grid::new("server_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("端口"); ui.add(egui::DragValue::new(&mut self.config_edit.port).range(1024..=65535)); ui.end_row();
+                ui.label("并发"); ui.add(egui::DragValue::new(&mut self.config_edit.concurrency).range(1..=32)); ui.end_row();
+                ui.label("缓存"); ui.checkbox(&mut self.config_edit.cache.enabled, "启用缓存"); ui.end_row();
+                ui.label("复核"); ui.checkbox(&mut self.config_edit.review.enabled, "启用复核记录"); ui.end_row();
+            });
+            ui.label(format!("配置文件: {}", self.config_path.display()));
+            ui.label(format!("数据目录: {}", self.data_dir.display()));
+            ui.separator();
+            if ui.button("保存配置").clicked() {
+                let old_port = { let d = self.state.data.lock().unwrap(); d.config.port };
+                {
+                    let mut d = self.state.data.lock().unwrap();
+                    d.config = self.config_edit.clone();
+                }
+                match self.state.save_config(&self.config_edit) {
+                    Ok(_) => {
+                        let sem = Arc::new(tokio::sync::Semaphore::new(self.config_edit.concurrency.max(1)));
+                        *self.state.semaphore.lock().unwrap() = sem;
+                        if old_port != self.config_edit.port && self.server.running {
+                            self.stop_server();
+                            self.start_server();
+                        }
+                        self.status_msg = "配置已保存".to_string();
+                    }
+                    Err(e) => self.status_msg = format!("保存失败: {}", e),
+                }
+            }
+        });
+    }
+}
+
+impl TikuApp {
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        if let Some(join) = &self.server.join {
+            if join.is_finished() { self.server.running = false; self.server.join = None; }
+        }
+        egui::Panel::top("top_panel").show(ui, |ui| { self.top_bar(ui); });
+        egui::Panel::bottom("bottom_panel").show(ui, |ui| { ui.label(&self.status_msg); });
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Status, "状态");
+                ui.selectable_value(&mut self.tab, Tab::Review, "复核");
+                ui.selectable_value(&mut self.tab, Tab::Config, "配置");
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Status => self.status_tab(ui),
+                Tab::Review => self.review_tab(ui),
+                Tab::Config => self.config_tab(ui),
+            }
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(1000));
+    }
+}
+
+impl eframe::App for TikuApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ReviewItem;
+
+    #[test]
+    fn render_all_tabs() {
+        let cfg = Config::default();
+        let tmp = std::env::temp_dir().join(format!("tiku-gui-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(AppState::new(cfg.clone(), tmp.join("config.json"), tmp.clone()));
+        {
+            let mut d = state.data.lock().unwrap();
+            d.review.items.insert("h1".into(), ReviewItem {
+                hash: "h1".into(),
+                title: "测试问答题".into(),
+                options: vec!["甲".into(), "乙".into()],
+                qtype: "single".into(),
+                images_count: 0,
+                reason: Some("unparsed-answer".into()),
+                resolved: false,
+                manual_answer: None,
+                auto_answer: None,
+                created_at: String::new(),
+                updated_at: "2026".into(),
+            });
+        }
+        let runtime = Arc::new(Runtime::new().unwrap());
+        let mut app = TikuApp {
+            runtime,
+            state,
+            config_path: tmp.join("config.json"),
+            data_dir: tmp.clone(),
+            tab: Tab::Status,
+            config_edit: cfg,
+            status_msg: String::new(),
+            server: ServerHandle { running: false, port: 8321, shutdown: None, join: None, error: None },
+            selected_review: None,
+            review_input: String::new(),
+            only_pending: true,
+            key_input: String::new(),
+            vision_key_input: String::new(),
+            passphrase_input: String::new(),
+            use_passphrase: false,
+            unlock_input: String::new(),
+        };
+        for tab in [Tab::Status, Tab::Review, Tab::Config] {
+            app.tab = tab;
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| { app.draw(ui); });
+            out.drop_without_applying_deltas();
+        }
+        app.tab = Tab::Review;
+        app.selected_review = Some("h1".into());
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| { app.draw(ui); });
+        out.drop_without_applying_deltas();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

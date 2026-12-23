@@ -1,0 +1,28 @@
+{
+  "_说明": "复制本文件为 config.json。API key 不写在这里：请运行程序后在 GUI 的「密钥」区填写并保存，会加密到 secrets.bin（TPM 优先，失败降级 DPAPI）。也可用环境变量 DEEPSEEK_API_KEY（优先级最高）。",
+  "port": 8321,
+  "host": "127.0.0.1",
+  "dataDir": "data",
+  "api": {
+    "baseURL": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "apiKey": "",
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "timeoutMs": 45000,
+    "maxTokens": 512,
+    "temperature": 0
+  },
+  "vision": {
+    "baseURL": "",
+    "model": "",
+    "apiKey": "",
+    "apiKeyEnv": "",
+    "timeoutMs": 45000,
+    "maxTokens": 512,
+    "temperature": 0
+  },
+  "concurrency": 4,
+  "cache": { "enabled": true, "file": "cache.json", "ttlMs": 0, "maxEntries": 5000 },
+  "review": { "enabled": true, "file": "review.json" },
+  "log": { "file": "bridge.log", "previewChars": 80, "maxLines": 500 }
+}
