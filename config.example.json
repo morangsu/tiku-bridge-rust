@@ -21,7 +21,7 @@
     "maxTokens": 512,
     "temperature": 0
   },
-  "concurrency": 4,
+  "concurrency": 3,
   "cache": { "enabled": true, "file": "cache.json", "ttlMs": 0, "maxEntries": 5000 },
   "review": { "enabled": true, "file": "review.json" },
   "log": { "file": "bridge.log", "previewChars": 80, "maxLines": 500 }

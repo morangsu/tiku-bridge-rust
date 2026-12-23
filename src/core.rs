@@ -182,10 +182,14 @@ impl AppState {
         match secrets::load(&self.secrets_path, passphrase) {
             Ok(data) => {
                 self.apply_secret_to_memory(&data);
-                let mut st = self.secret_status.lock().unwrap();
-                st.exists = true;
-                st.unlocked = true;
-                st.error = None;
+                let scheme = {
+                    let mut st = self.secret_status.lock().unwrap();
+                    st.exists = true;
+                    st.unlocked = true;
+                    st.error = None;
+                    st.scheme.clone()
+                };
+                self.log_event("info", "secrets-unlocked", json!({"scheme": scheme}));
                 Ok(())
             }
             Err(e) => {
@@ -234,14 +238,21 @@ impl AppState {
             if need_pw {
                 let pw = std::env::var("TIKU_PASSPHRASE").ok();
                 if let Some(pw) = pw.filter(|p| !p.is_empty()) {
-                    let _ = self.unlock_secrets(Some(&pw));
+                    if let Err(e) = self.unlock_secrets(Some(&pw)) {
+                        self.log_event("warn", "secrets-unlock-failed", json!({"error": e}));
+                    }
                 } else {
-                    let mut st = self.secret_status.lock().unwrap();
-                    st.unlocked = false;
-                    st.error = Some("需要启动口令（GUI 输入或设置环境变量 TIKU_PASSPHRASE）".to_string());
+                    {
+                        let mut st = self.secret_status.lock().unwrap();
+                        st.unlocked = false;
+                        st.error = Some("需要启动口令（GUI 输入或设置环境变量 TIKU_PASSPHRASE）".to_string());
+                    }
+                    self.log_event("warn", "secrets-locked", json!({"reason": "passphrase-required"}));
                 }
             } else {
-                let _ = self.unlock_secrets(None);
+                if let Err(e) = self.unlock_secrets(None) {
+                    self.log_event("warn", "secrets-unlock-failed", json!({"error": e}));
+                }
             }
             return;
         }

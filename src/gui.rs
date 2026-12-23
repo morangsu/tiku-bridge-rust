@@ -37,6 +37,9 @@ pub struct TikuApp {
     passphrase_input: String,
     use_passphrase: bool,
     unlock_input: String,
+    unlock_prompt_open: bool,
+    unlock_prompt_focus: bool,
+    unlock_error: String,
 }
 
 fn fmt_uptime(sec: u64) -> String {
@@ -141,6 +144,8 @@ impl TikuApp {
             _ => Tab::Status,
         };
         let port = config.port;
+        let secret_status = state.secret_status();
+        let need_passphrase = secret_status.exists && secret_status.passphrase && !secret_status.unlocked;
         let mut app = Self {
             runtime,
             state,
@@ -148,7 +153,7 @@ impl TikuApp {
             data_dir,
             tab: start_tab,
             config_edit: config,
-            status_msg: String::new(),
+            status_msg: if need_passphrase { "密钥已锁定：请输入启动口令解锁（未解锁前服务不会启动）".to_string() } else { String::new() },
             server: ServerHandle { running: false, port, shutdown: None, join: None, error: None },
             selected_review: None,
             review_input: String::new(),
@@ -156,11 +161,50 @@ impl TikuApp {
             key_input: String::new(),
             vision_key_input: String::new(),
             passphrase_input: String::new(),
-            use_passphrase: false,
+            use_passphrase: secret_status.passphrase,
             unlock_input: String::new(),
+            unlock_prompt_open: need_passphrase,
+            unlock_prompt_focus: need_passphrase,
+            unlock_error: String::new(),
         };
-        app.start_server();
+        if !need_passphrase {
+            app.start_server();
+        }
         app
+    }
+
+    fn secret_locked(&self) -> bool {
+        let st = self.state.secret_status();
+        st.exists && st.passphrase && !st.unlocked
+    }
+
+    fn try_unlock(&mut self, start_server_after: bool) {
+        let pw = self.unlock_input.clone();
+        if pw.is_empty() {
+            self.unlock_error = "请输入启动口令".to_string();
+            return;
+        }
+        match self.state.unlock_secrets(Some(&pw)) {
+            Ok(_) => {
+                self.unlock_input.clear();
+                self.unlock_error.clear();
+                self.status_msg = "已解锁密钥".to_string();
+                if start_server_after && !self.server.running {
+                    self.start_server();
+                }
+            }
+            Err(e) => {
+                self.unlock_error = e.clone();
+                self.status_msg = format!("解锁失败: {e}");
+            }
+        }
+    }
+
+    fn show_unlock_prompt(&mut self) {
+        self.unlock_input.clear();
+        self.unlock_error.clear();
+        self.unlock_prompt_open = true;
+        self.unlock_prompt_focus = true;
     }
 
     fn start_server(&mut self) {
@@ -205,15 +249,14 @@ impl TikuApp {
         ui.horizontal(|ui| {
             ui.heading("Tiku-Bridge");
             ui.separator();
-            let (text, color) = if self.server.running {
-                (format!("服务运行中 :{}", self.server.port), egui::Color32::from_rgb(78, 201, 160))
-            } else {
-                ("服务已停止".to_string(), egui::Color32::from_rgb(224, 108, 108))
-            };
-            ui.colored_label(color, text);
-            if self.server.running {
+            if self.secret_locked() {
+                ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "密钥未解锁");
+                if ui.button("解锁密钥").clicked() { self.show_unlock_prompt(); }
+            } else if self.server.running {
+                ui.colored_label(egui::Color32::from_rgb(78, 201, 160), format!("服务运行中 :{}", self.server.port));
                 if ui.button("停止").clicked() { self.stop_server(); }
             } else {
+                ui.colored_label(egui::Color32::from_rgb(224, 108, 108), "服务已停止");
                 if ui.button("启动").clicked() { self.start_server(); }
             }
             if ui.button("复制 OCS 配置").clicked() {
@@ -227,6 +270,42 @@ impl TikuApp {
         });
     }
 
+    fn unlock_modal(&mut self, ctx: &egui::Context) {
+        let mut submit = false;
+        let mut later = false;
+        egui::Modal::new(egui::Id::unique("unlock_modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("解锁本机密钥");
+            ui.label("已启用启动口令。输入口令后才会加载 API Key 并启动本地服务。");
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.unlock_input).password(true).hint_text("启动口令").desired_width(f32::INFINITY));
+            if self.unlock_prompt_focus {
+                resp.request_focus();
+                self.unlock_prompt_focus = false;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if !self.unlock_error.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(224, 108, 108), &self.unlock_error);
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.unlock_input.is_empty(), egui::Button::new("解锁")).clicked() { submit = true; }
+                if ui.button("稍后").clicked() { later = true; }
+            });
+            ui.small("未解锁前本地 HTTP 服务不会启动。也可设置环境变量 TIKU_PASSPHRASE 后重启。");
+        });
+        if submit {
+            self.try_unlock(true);
+            if self.unlock_error.is_empty() {
+                self.unlock_prompt_open = false;
+                self.unlock_prompt_focus = false;
+            }
+        } else if later {
+            self.unlock_prompt_open = false;
+            self.status_msg = "密钥尚未解锁：可在顶部「解锁密钥」或配置页解锁".to_string();
+        }
+    }
+
     fn status_tab(&mut self, ui: &mut egui::Ui) {
         let (config, stats, cache_len, pending, total_review, logs, uptime_sec) = {
             let d = self.state.data.lock().unwrap();
@@ -236,7 +315,15 @@ impl TikuApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(format!("模型: {}", config.api.model));
-                ui.label(format!("Key: {}", if api_key_configured(&config) { "已配置" } else { "未配置" }));
+                let sstatus = self.state.secret_status();
+                let key_state = if api_key_configured(&config) {
+                    "已配置"
+                } else if sstatus.exists && sstatus.passphrase && !sstatus.unlocked {
+                    "已保存但未解锁（需要启动口令）"
+                } else {
+                    "未配置"
+                };
+                ui.label(format!("Key: {}", key_state));
                 ui.label(format!("缓存: {}", if config.cache.enabled { format!("{} 条", cache_len) } else { "关闭".to_string() }));
                 ui.label(format!("复核: {} 待处理 / {} 总计", pending, total_review));
             });
@@ -337,21 +424,76 @@ impl TikuApp {
         });
     }
 
+    fn save_config_edit(&mut self) {
+        let (old_port, old_host) = {
+            let d = self.state.data.lock().unwrap();
+            (d.config.port, d.config.host.clone())
+        };
+        match self.state.save_config(&self.config_edit) {
+            Ok(_) => {
+                // config.json 不保存密钥；更新内存配置时必须保留已解锁的 key，避免保存配置后请求全部失败。
+                let (api_key, vision_key) = {
+                    let d = self.state.data.lock().unwrap();
+                    (d.config.api.api_key.clone(), d.config.vision.api_key.clone())
+                };
+                let mut next = self.config_edit.clone();
+                next.api.api_key = api_key;
+                next.vision.api_key = vision_key;
+                {
+                    let mut d = self.state.data.lock().unwrap();
+                    d.config = next;
+                }
+                let sem = Arc::new(tokio::sync::Semaphore::new(self.config_edit.concurrency.max(1)));
+                *self.state.semaphore.lock().unwrap() = sem;
+                if (old_port != self.config_edit.port || old_host != self.config_edit.host) && self.server.running {
+                    self.stop_server();
+                    self.start_server();
+                }
+                self.status_msg = "配置已保存".to_string();
+            }
+            Err(e) => self.status_msg = format!("保存失败: {e}"),
+        }
+    }
+
     fn config_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("API");
+            ui.horizontal(|ui| {
+                ui.heading("配置");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("保存配置").clicked() { self.save_config_edit(); }
+                });
+            });
+            ui.small("常规设置保存到 config.json；API Key / 启动口令单独加密保存到 secrets.bin。保存配置不会清除已解锁的密钥。");
+            ui.add_space(4.0);
+            ui.separator();
+
+            ui.heading("服务与并发");
+            egui::Grid::new("server_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("监听地址"); ui.text_edit_singleline(&mut self.config_edit.host); ui.end_row();
+                ui.label("端口"); ui.add(egui::DragValue::new(&mut self.config_edit.port).range(1024..=65535)); ui.end_row();
+                ui.label("并发"); ui.add(egui::DragValue::new(&mut self.config_edit.concurrency).range(1..=32)); ui.end_row();
+                ui.label("缓存"); ui.checkbox(&mut self.config_edit.cache.enabled, "启用缓存"); ui.end_row();
+                ui.label("复核"); ui.checkbox(&mut self.config_edit.review.enabled, "启用复核记录"); ui.end_row();
+            });
+            ui.small("默认并发 3；过高可能触发 API 限流。监听地址默认 127.0.0.1；改成 0.0.0.0 前请评估暴露风险。");
+            ui.add_space(6.0);
+            ui.separator();
+
+            ui.heading("文本模型（API）");
             egui::Grid::new("api_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("baseURL"); ui.text_edit_singleline(&mut self.config_edit.api.base_url); ui.end_row();
                 ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.api.model); ui.end_row();
-                ui.label("apiKey"); ui.label("（在下方「密钥」区单独加密保存，不写入 config.json）"); ui.end_row();
                 ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.api.api_key_env); ui.end_row();
                 ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.api.timeout_ms).range(1000..=60000)); ui.end_row();
                 ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.api.max_tokens).range(64..=8192)); ui.end_row();
                 ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.api.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
             });
             let env_set = !self.config_edit.api.api_key_env.is_empty() && std::env::var(&self.config_edit.api.api_key_env).map(|v| !v.trim().is_empty()).unwrap_or(false);
-            if env_set { ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "环境变量已设置，会优先于 apiKey 字段"); }
+            if env_set { ui.colored_label(egui::Color32::from_rgb(224, 176, 80), "环境变量已设置，会优先于本机密钥"); }
+            ui.small("API Key 不写入 config.json；在下方「密钥（本机加密）」区保存。");
+            ui.add_space(6.0);
             ui.separator();
+
             ui.heading("密钥（本机加密）");
             let sstatus = self.state.secret_status();
             let scheme_label = match sstatus.scheme.as_str() {
@@ -360,53 +502,44 @@ impl TikuApp {
                 "" => "-",
                 other => other,
             };
-            ui.label(format!("状态: {} | 方案: {} | 启动口令: {}", if sstatus.exists { if sstatus.unlocked { "已配置并解锁" } else { "已配置但未解锁" } } else { "未配置" }, scheme_label, if sstatus.passphrase { "已启用" } else { "未启用" }));
-            if let Some(err) = &sstatus.error { ui.colored_label(egui::Color32::from_rgb(224, 108, 108), format!("提示: {err}")); }
+            let key_state = if !sstatus.exists { "未配置" } else if sstatus.unlocked { "已配置并解锁" } else { "已配置但未解锁" };
+            ui.label(format!("状态: {} | 方案: {} | 启动口令: {}", key_state, scheme_label, if sstatus.passphrase { "已启用" } else { "未启用" }));
+            if let Some(err) = &sstatus.error {
+                let color = if sstatus.exists && sstatus.passphrase && !sstatus.unlocked { egui::Color32::from_rgb(224, 176, 80) } else { egui::Color32::from_rgb(224, 108, 108) };
+                ui.colored_label(color, format!("提示: {err}"));
+            }
+            if sstatus.exists && sstatus.passphrase && !sstatus.unlocked {
+                ui.horizontal(|ui| {
+                    ui.label("启动口令");
+                    ui.add(egui::TextEdit::singleline(&mut self.unlock_input).password(true).hint_text("输入后解锁"));
+                    if ui.button("解锁").clicked() { self.try_unlock(true); }
+                });
+                if !self.unlock_error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(224, 108, 108), &self.unlock_error);
+                }
+            }
             if let Some(err) = &sstatus.tpm_error {
                 ui.colored_label(egui::Color32::from_rgb(224, 176, 80), format!("TPM 未使用（已降级 DPAPI）: {err}"));
                 if err.contains("80090030") {
-                    ui.small("0x80090030 = NTE_DEVICE_NOT_READY：Windows 的 TPM 加密提供程序当前未就绪。\n请直接从资源管理器双击 exe 运行（不要通过受限终端/服务）。\n并在管理员 PowerShell 检查 Get-Tpm 的 TpmReady / RestartPending。");
+                    ui.small("0x80090030 = NTE_DEVICE_NOT_READY：Windows 的 TPM 加密提供程序当前未就绪。请直接从资源管理器双击 exe 运行，并用管理员 PowerShell 检查 Get-Tpm / RestartPending。");
                 } else if err.contains("80090010") {
-                    ui.small("0x80090010 = NTE_PERM：上次保存时 TPM 密钥尚未创建（创建密钥需要管理员权限一次）。\n点「初始化 TPM（管理员）」授权一次；成功后重新保存密钥即可切换为 TPM。");
+                    ui.small("0x80090010 = NTE_PERM：TPM 密钥尚未初始化。点下方「初始化 TPM（管理员）」授权一次；成功后重新保存密钥。");
                 }
             }
-            if sstatus.exists && !sstatus.unlocked {
-                ui.horizontal(|ui| {
-                    ui.label("启动口令");
-                    ui.add(egui::TextEdit::singleline(&mut self.unlock_input).password(true));
-                    if ui.button("解锁").clicked() {
-                        let pw = self.unlock_input.clone();
-                        match self.state.unlock_secrets(Some(&pw)) {
-                            Ok(_) => { self.status_msg = "已解锁密钥".to_string(); self.unlock_input.clear(); }
-                            Err(e) => self.status_msg = format!("解锁失败: {e}"),
-                        }
-                    }
-                });
-            }
+            ui.label("保存新的密钥（输入框留空表示沿用已解锁的密钥）：");
             egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("API Key");
-                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("留空表示不修改"));
-                ui.end_row();
-                ui.label("Vision Key");
-                ui.add(egui::TextEdit::singleline(&mut self.vision_key_input).password(true).hint_text("可选，留空表示不修改"));
-                ui.end_row();
-                ui.label("启用启动口令");
-                ui.checkbox(&mut self.use_passphrase, "启用");
-                ui.end_row();
-                ui.label("启动口令");
-                ui.add_enabled(self.use_passphrase, egui::TextEdit::singleline(&mut self.passphrase_input).password(true).hint_text("启用后每次启动需输入"));
-                ui.end_row();
+                ui.label("API Key"); ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("留空表示不修改")); ui.end_row();
+                ui.label("Vision Key"); ui.add(egui::TextEdit::singleline(&mut self.vision_key_input).password(true).hint_text("可选，留空表示不修改")); ui.end_row();
+                ui.label("启动口令"); ui.checkbox(&mut self.use_passphrase, "启用"); ui.end_row();
+                ui.label("设置口令"); ui.add_enabled(self.use_passphrase, egui::TextEdit::singleline(&mut self.passphrase_input).password(true).hint_text("启用后每次启动需输入")); ui.end_row();
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("保存密钥（本机加密）").clicked() {
                     let sstatus2 = self.state.secret_status();
                     let (mem_api, mem_vis) = if sstatus2.exists && sstatus2.unlocked {
-                        // 已解锁时，未输入新 key 的字段沿用内存中的原值
                         let d = self.state.data.lock().unwrap();
                         (d.config.api.api_key.clone(), d.config.vision.api_key.clone())
-                    } else {
-                        (String::new(), String::new())
-                    };
+                    } else { (String::new(), String::new()) };
                     if self.key_input.trim().is_empty() && mem_api.trim().is_empty() {
                         self.status_msg = "请先输入 API Key（或先解锁已有密钥）".to_string();
                     } else if self.use_passphrase && self.passphrase_input.is_empty() {
@@ -422,7 +555,9 @@ impl TikuApp {
                                     Some(err) => format!("密钥已保存（{}）；TPM 不可用，已降级 DPAPI: {err}", outcome.scheme),
                                     None => format!("密钥已加密保存（{}）", outcome.scheme),
                                 };
+                                self.use_passphrase = self.state.secret_status().passphrase;
                                 self.key_input.clear(); self.vision_key_input.clear(); self.passphrase_input.clear();
+                                self.unlock_error.clear();
                             }
                             Err(e) => self.status_msg = format!("保存密钥失败: {e}"),
                         }
@@ -430,10 +565,20 @@ impl TikuApp {
                 }
                 if ui.button("重置密钥").clicked() {
                     match self.state.reset_secrets() {
-                        Ok(_) => self.status_msg = "已重置本机密钥".to_string(),
+                        Ok(_) => {
+                            self.use_passphrase = false;
+                            self.passphrase_input.clear();
+                            self.key_input.clear();
+                            self.vision_key_input.clear();
+                            self.unlock_input.clear();
+                            self.unlock_error.clear();
+                            self.status_msg = "已重置本机密钥".to_string();
+                        }
                         Err(e) => self.status_msg = format!("重置失败: {e}"),
                     }
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("测试 TPM").clicked() {
                     match crate::secrets::tpm_selftest() {
                         Ok(_) => self.status_msg = "TPM 自检成功：当前可用的 TPM 硬件加密".to_string(),
@@ -455,44 +600,28 @@ impl TikuApp {
                     }
                 }
             });
+            ui.add_space(6.0);
             ui.separator();
-            ui.heading("Vision");
+
+            ui.heading("视觉模型（Vision，可选）");
             egui::Grid::new("vision_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("baseURL"); ui.text_edit_singleline(&mut self.config_edit.vision.base_url); ui.end_row();
                 ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.vision.model); ui.end_row();
-                ui.label("apiKey"); ui.label("（在下方「密钥」区单独加密保存）"); ui.end_row();
                 ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.vision.api_key_env); ui.end_row();
+                ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.timeout_ms).range(1000..=60000)); ui.end_row();
+                ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.max_tokens).range(64..=8192)); ui.end_row();
+                ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.vision.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
             });
+            ui.small("图片题在配置了 Vision 的 model 或 baseURL 时优先使用视觉模型；Vision Key 留空时回退到文本模型密钥。");
+            ui.add_space(6.0);
             ui.separator();
-            ui.heading("服务");
-            egui::Grid::new("server_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("端口"); ui.add(egui::DragValue::new(&mut self.config_edit.port).range(1024..=65535)); ui.end_row();
-                ui.label("并发"); ui.add(egui::DragValue::new(&mut self.config_edit.concurrency).range(1..=32)); ui.end_row();
-                ui.label("缓存"); ui.checkbox(&mut self.config_edit.cache.enabled, "启用缓存"); ui.end_row();
-                ui.label("复核"); ui.checkbox(&mut self.config_edit.review.enabled, "启用复核记录"); ui.end_row();
-            });
+
+            ui.heading("数据与文件");
             ui.label(format!("配置文件: {}", self.config_path.display()));
             ui.label(format!("数据目录: {}", self.data_dir.display()));
-            ui.separator();
-            if ui.button("保存配置").clicked() {
-                let old_port = { let d = self.state.data.lock().unwrap(); d.config.port };
-                {
-                    let mut d = self.state.data.lock().unwrap();
-                    d.config = self.config_edit.clone();
-                }
-                match self.state.save_config(&self.config_edit) {
-                    Ok(_) => {
-                        let sem = Arc::new(tokio::sync::Semaphore::new(self.config_edit.concurrency.max(1)));
-                        *self.state.semaphore.lock().unwrap() = sem;
-                        if old_port != self.config_edit.port && self.server.running {
-                            self.stop_server();
-                            self.start_server();
-                        }
-                        self.status_msg = "配置已保存".to_string();
-                    }
-                    Err(e) => self.status_msg = format!("保存失败: {}", e),
-                }
-            }
+            ui.small("API Key 与启动口令不写入 config.json。修改数据目录相关配置后请重启程序生效。");
+            ui.add_space(4.0);
+            if ui.button("保存配置").clicked() { self.save_config_edit(); }
         });
     }
 }
@@ -517,6 +646,10 @@ impl TikuApp {
                 Tab::Config => self.config_tab(ui),
             }
         });
+        if self.unlock_prompt_open {
+            let ctx = ui.ctx().clone();
+            self.unlock_modal(&ctx);
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(1000));
     }
 }
@@ -571,6 +704,9 @@ mod tests {
             passphrase_input: String::new(),
             use_passphrase: false,
             unlock_input: String::new(),
+            unlock_prompt_open: false,
+            unlock_prompt_focus: false,
+            unlock_error: String::new(),
         };
         for tab in [Tab::Status, Tab::Review, Tab::Config] {
             app.tab = tab;
@@ -583,6 +719,57 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| { app.draw(ui); });
         out.drop_without_applying_deltas();
+        app.unlock_prompt_open = true;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| { app.draw(ui); });
+        out.drop_without_applying_deltas();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_config_preserves_unlocked_keys() {
+        let cfg = Config::default();
+        let tmp = std::env::temp_dir().join(format!("tiku-gui-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(AppState::new(cfg.clone(), tmp.join("config.json"), tmp.clone()));
+        {
+            let mut d = state.data.lock().unwrap();
+            d.config.api.api_key = "test-api-key".into();
+            d.config.vision.api_key = "test-vision-key".into();
+        }
+        let runtime = Arc::new(Runtime::new().unwrap());
+        let mut app = TikuApp {
+            runtime,
+            state: state.clone(),
+            config_path: tmp.join("config.json"),
+            data_dir: tmp.clone(),
+            tab: Tab::Config,
+            config_edit: cfg,
+            status_msg: String::new(),
+            server: ServerHandle { running: false, port: 8321, shutdown: None, join: None, error: None },
+            selected_review: None,
+            review_input: String::new(),
+            only_pending: true,
+            key_input: String::new(),
+            vision_key_input: String::new(),
+            passphrase_input: String::new(),
+            use_passphrase: false,
+            unlock_input: String::new(),
+            unlock_prompt_open: false,
+            unlock_prompt_focus: false,
+            unlock_error: String::new(),
+        };
+        app.config_edit.concurrency = 5;
+        app.save_config_edit();
+        let d = state.data.lock().unwrap();
+        assert_eq!(d.config.api.api_key, "test-api-key");
+        assert_eq!(d.config.vision.api_key, "test-vision-key");
+        assert_eq!(d.config.concurrency, 5);
+        drop(d);
+        let raw = std::fs::read_to_string(tmp.join("config.json")).unwrap();
+        assert!(!raw.contains("test-api-key"));
+        assert!(!raw.contains("test-vision-key"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -24,7 +24,7 @@ impl Default for Config {
             data_dir: "data".to_string(),
             api: ApiConfig::default(),
             vision: VisionConfig::default(),
-            concurrency: 4,
+            concurrency: 3,
             cache: CacheConfig::default(),
             review: ReviewConfig::default(),
             log: LogConfig::default(),
