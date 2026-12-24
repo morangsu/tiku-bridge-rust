@@ -18,14 +18,14 @@ OCS 与 AI API 之间的 Rust 桥接，带桌面 GUI。旧版 Node 版 Tiku-Brid
 - **图片题**：OCS 传 images 时按 OpenAI 兼容 image_url 发送；可单独配置 vision provider。
 - **并发**：默认 3，可配置；建议保持 3 以降低触发 API 限流的概率。
 - **key 安全**：key 存入本机加密的 secrets.bin（TPM 首选、DPAPI 降级）或环境变量，不写入 config.json，不进 exe、不进日志、不进 OCS 配置；错误信息里的 key 替换为 ***。OCS 配置里只包含本机随机 API 令牌（api-token），不包含 API Key。
-- **本机接口安全**：/query 必须携带本机 API 令牌（请求体 token 字段或 X-Tiku-Token 请求头）；默认只监听回环地址；不发送浏览器 CORS 头；非回环 baseURL 强制 HTTPS；apiKeyEnv 只接受 DEEPSEEK_* / TIKU_* 变量名；上游响应体上限 4 MB。
+- **本机接口安全**：/query 必须携带本机 API 令牌（请求体 token 字段或 X-Tiku-Token 请求头）；令牌随机 32 字节，用 TPM/DPAPI 加密保存在 api-token.bin（换机或换 Windows 用户后无法解密，会自动重新生成）；默认只监听回环地址；不发送浏览器 CORS 头；非回环 baseURL 强制 HTTPS；apiKeyEnv 只接受 DEEPSEEK_* / TIKU_* 变量名；上游响应体上限 4 MB。
 
 ## 使用
 
 1. 从 GitHub Releases 下载 `Tiku-Bridge-Rust-<tag>-windows-x64.zip`，解压后双击 `Tiku-Bridge.exe` 直接运行（release 版已切成 Windows GUI 子系统，不弹命令行窗口）；也可双击 `start.vbs`（同样无黑框，首次会复制 config.json）。`start.cmd` 仍保留给需要看控制台的场景。
 2. 设置 key：环境变量 DEEPSEEK_API_KEY，或在 GUI 配置页「密钥（本机加密）」区填写并保存。
 3. GUI 会自动在 127.0.0.1:8321 启动 HTTP 服务；顶部可停止/启动。
-4. 在 GUI 顶部点「复制 OCS 配置」，粘贴到 OCS 的 通用 → 全局设置 → 题库配置，只留这一个源并关闭 OCS 题库缓存。配置包含本机随机 API 令牌，必须由 GUI 生成（dist/copy-ocs.cmd 仅提示操作，不再复制静态模板）。
+4. 在 GUI 顶部点「复制 OCS 配置」，粘贴到 OCS 的 通用 → 全局设置 → 题库配置，只留这一个源并关闭 OCS 题库缓存。配置包含本机随机 API 令牌，必须由 GUI 生成（dist/copy-ocs.cmd 仅提示操作，不再复制静态模板）。旧版明文 api-token 会在首次启动时自动加密迁入 api-token.bin 并删除明文。
 
 无界面模式（用于脚本/测试；release exe 无控制台，输出写入 data/bridge.log）：
 
@@ -69,7 +69,7 @@ API key 不再写入 config.json。运行时在 GUI 的「配置 → 密钥（�
   5. 可在 BIOS/UEFI 中确认 TPM/fTPM 已启用；必要时更新 BIOS/Windows。
 - 如果错误含 `0x80090010`（`NTE_PERM`，常见于 `create key: 拒绝访问`）：创建持久化 TPM 密钥需要管理员权限。点界面「初始化 TPM（管理员）」并在 UAC 中允许一次（请用当前 Windows 账号，不要换成另一个管理员账号），成功后再点「保存密钥（本机加密）」即可切换到 TPM。初始化只需要一次；普通权限启动仍能打开并使用已创建的密钥。
 - 如果错误是其他 `open key` / `create key` / `finalize key` 等：把界面上的完整错误发给开发者定位。
-- 本机 TPM 密钥名：`TikuBridge.Secrets.v1`（RSA-2048，私钥不可导出，仅用于封装随机 DEK）。
+- 本机 TPM 密钥名：`TikuBridge.Secrets.v1`（API Key / 启动口令）与 `TikuBridge.ApiToken.v1`（本机 API 令牌），均为 RSA-2048、私钥不可导出，仅用于封装随机 DEK。点「初始化 TPM（管理员）」会同时创建两个密钥；重置密钥只删除前者，不影响已加密的 api-token.bin。
 
 ### 可选启动口令
 

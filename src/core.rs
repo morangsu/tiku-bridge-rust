@@ -185,7 +185,7 @@ impl AppState {
         let http = reqwest::Client::builder().build().unwrap_or_else(|_| reqwest::Client::new());
         let concurrency = config.concurrency.max(1);
         let secrets_path = secrets::secrets_path(&config_path);
-        let (api_token, token_error) = load_or_create_api_token(&config_path);
+        let (api_token, token_error, token_migrated) = load_or_create_api_token(&config_path);
         let status = match secrets::read_meta(&secrets_path) {
             Some(m) => SecretStatus { exists: true, scheme: m.scheme, passphrase: m.passphrase, unlocked: false, error: None, tpm_error: m.tpm_error },
             None => SecretStatus::default(),
@@ -201,7 +201,10 @@ impl AppState {
             semaphore: Arc::new(Mutex::new(Arc::new(Semaphore::new(concurrency)))),
         };
         if let Some(err) = token_error {
-            state.log_event("warn", "api-token-save-failed", json!({"error": err}));
+            state.log_event("warn", "api-token-warning", json!({"error": err}));
+        }
+        if token_migrated {
+            state.log_event("info", "api-token-migrated", json!({"from": "plaintext", "to": "api-token.bin"}));
         }
         state
     }
@@ -225,8 +228,7 @@ impl AppState {
     pub fn regenerate_api_token(&self) -> Result<String, String> {
         let token = secrets::random_token()?;
         let path = api_token_path(&self.config_path);
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| format!("创建令牌目录失败: {e}"))?; }
-        fs::write(&path, &token).map_err(|e| format!("写入 api-token 失败: {e}"))?;
+        persist_api_token(&path, &token)?;
         self.data.lock().unwrap().api_token = token.clone();
         self.log_event("info", "api-token-regenerated", json!({}));
         Ok(token)
@@ -465,6 +467,10 @@ fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, keep_files: usize) {
 }
 
 pub fn api_token_path(config_path: &Path) -> PathBuf {
+    config_path.parent().map(|p| p.join("api-token.bin")).unwrap_or_else(|| PathBuf::from("api-token.bin"))
+}
+
+pub fn legacy_api_token_path(config_path: &Path) -> PathBuf {
     config_path.parent().map(|p| p.join("api-token")).unwrap_or_else(|| PathBuf::from("api-token"))
 }
 
@@ -472,21 +478,49 @@ fn valid_api_token(token: &str) -> bool {
     token.len() >= 32 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// 令牌单独放在 config.json 同目录的 api-token 文件，不写入 config.json，
-/// 避免与旧配置明文 API Key 的迁移/清理逻辑互相影响。
-fn load_or_create_api_token(config_path: &Path) -> (String, Option<String>) {
+fn persist_api_token(path: &Path, token: &str) -> Result<(), String> {
+    secrets::save_token(path, token).map(|_| ()).map_err(|e| format!("保存加密 API 令牌失败: {e}"))
+}
+
+/// 令牌用 TPM/DPAPI 加密保存在 config.json 同目录的 api-token.bin，不写入 config.json。
+/// 返回 (token, 警告, 是否由旧明文迁移)。旧明文 api-token 只在加密写入并校验成功后删除。
+fn load_or_create_api_token(config_path: &Path) -> (String, Option<String>, bool) {
     let path = api_token_path(config_path);
-    if let Ok(s) = fs::read_to_string(&path) {
-        let t = s.trim();
-        if valid_api_token(t) { return (t.to_string(), None); }
+    let mut warn: Option<String> = None;
+    if path.exists() {
+        match secrets::load_token(&path) {
+            Ok(t) if valid_api_token(t.trim()) => return (t.trim().to_string(), None, false),
+            Ok(_) => warn = Some("加密 API 令牌内容无效，已重新生成".to_string()),
+            Err(e) => warn = Some(format!("读取加密 API 令牌失败，已重新生成: {e}")),
+        }
+    }
+    let legacy_path = legacy_api_token_path(config_path);
+    if let Ok(s) = fs::read_to_string(&legacy_path) {
+        let t = s.trim().to_string();
+        if valid_api_token(&t) {
+            match persist_api_token(&path, &t) {
+                Ok(()) => match secrets::load_token(&path) {
+                    Ok(back) if back == t => {
+                        let _ = fs::remove_file(&legacy_path);
+                        return (t, None, true);
+                    }
+                    _ => {}
+                },
+                Err(_) => {}
+            }
+            // 迁移失败时保留明文文件继续可用，避免旧 OCS 配置立即失效。
+            return (t, Some("旧明文 api-token 加密迁移失败，暂继续使用明文文件".to_string()), false);
+        }
     }
     match secrets::random_token() {
-        Ok(token) => {
-            if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-            let err = fs::write(&path, &token).err().map(|e| format!("写入 api-token 失败: {e}"));
-            (token, err)
-        }
-        Err(e) => (String::new(), Some(format!("生成 API token 失败: {e}"))),
+        Ok(token) => match persist_api_token(&path, &token) {
+            Ok(()) => (token, warn, false),
+            Err(e) => {
+                if warn.is_none() { warn = Some(e); }
+                (token, warn, false)
+            }
+        },
+        Err(e) => (String::new(), Some(format!("生成 API token 失败: {e}")), false),
     }
 }
 
@@ -1061,12 +1095,46 @@ mod log_time_tests {
         assert!(!state.token_matches("wrong"));
         assert!(api_token_path(&config_path).exists());
         let saved = fs::read_to_string(api_token_path(&config_path)).unwrap();
-        assert_eq!(saved.trim(), token);
+        assert!(!saved.contains(&token), "token file must be encrypted");
+        assert_eq!(secrets::load_token(&api_token_path(&config_path)).unwrap(), token);
 
         let token2 = state.regenerate_api_token().unwrap();
         assert_ne!(token, token2);
         assert!(state.token_matches(&token2));
         assert!(!state.token_matches(&token));
+        assert_eq!(secrets::load_token(&api_token_path(&config_path)).unwrap(), token2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_token_is_encrypted_and_removed() {
+        let dir = std::env::temp_dir().join(format!("tiku-token-migrate-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let legacy = "b".repeat(64);
+        fs::write(legacy_api_token_path(&config_path), &legacy).unwrap();
+        let state = AppState::new(Config::default(), config_path.clone(), dir.clone());
+        assert_eq!(state.api_token(), legacy);
+        assert!(!legacy_api_token_path(&config_path).exists(), "plaintext token must be removed after migration");
+        let raw = fs::read_to_string(api_token_path(&config_path)).unwrap();
+        assert!(!raw.contains(&legacy));
+        assert_eq!(secrets::load_token(&api_token_path(&config_path)).unwrap(), legacy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_secrets_keeps_encrypted_api_token() {
+        let dir = std::env::temp_dir().join(format!("tiku-token-reset-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let state = AppState::new(Config::default(), config_path.clone(), dir.clone());
+        let token = state.api_token();
+        state.save_secrets("secret-key", "", None).unwrap();
+        state.reset_secrets().unwrap();
+        assert_eq!(state.api_token(), token);
+        assert_eq!(secrets::load_token(&api_token_path(&config_path)).unwrap(), token);
         let _ = fs::remove_dir_all(&dir);
     }
 

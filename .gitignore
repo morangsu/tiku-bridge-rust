@@ -3,6 +3,7 @@ config.json
 dist/config.json
 secrets.bin
 api-token
+api-token.bin
 data/
 dist/data/
 *.log

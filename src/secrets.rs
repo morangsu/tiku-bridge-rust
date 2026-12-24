@@ -14,6 +14,7 @@ pub const SCHEME_TPM: &str = "tpm-rsa-oaep-sha256";
 pub const SCHEME_DPAPI: &str = "dpapi-user";
 const APP_ENTROPY: &[u8] = b"TikuBridge.Secrets.v1";
 pub const TPM_KEY_NAME: &str = "TikuBridge.Secrets.v1";
+pub const TOKEN_TPM_KEY_NAME: &str = "TikuBridge.ApiToken.v1";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredSecrets {
@@ -224,8 +225,81 @@ pub fn delete(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TokenEnvelope {
+    v: u32,
+    scheme: String,
+    dev_blob: String,
+    nonce: String,
+    ciphertext: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    tpm_error: String,
+}
+
+fn token_aad(env: &TokenEnvelope) -> Vec<u8> {
+    format!("{}|{}|{}|api-token", env.v, env.scheme, env.created_at).into_bytes()
+}
+
+/// 用本机 TPM/DPAPI 保护 API 令牌，不套启动口令层，便于服务启动时直接解密。
+/// 换机或换 Windows 用户后无法解密，会由调用方重新生成令牌。
+pub fn save_token(path: &Path, token: &str) -> Result<SaveOutcome, String> {
+    let mut dek = rand_bytes(32)?;
+    let created_at = chrono::Local::now().to_rfc3339();
+    let result = (|| -> Result<(String, Option<String>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+        let (scheme, dev_blob, tpm_error) = protect_token_dek(&dek)?;
+        let head = TokenEnvelope {
+            v: 1,
+            scheme: scheme.clone(),
+            dev_blob: String::new(),
+            nonce: String::new(),
+            ciphertext: String::new(),
+            created_at: created_at.clone(),
+            tpm_error: String::new(),
+        };
+        let aad = token_aad(&head);
+        let (nonce, ct) = aes_encrypt(&dek, &aad, token.as_bytes())?;
+        Ok((scheme, tpm_error, dev_blob, nonce, ct))
+    })();
+    dek.zeroize();
+    let (scheme, tpm_error, dev_blob, nonce, ct) = result?;
+    let env = TokenEnvelope {
+        v: 1,
+        scheme,
+        dev_blob: B64.encode(dev_blob),
+        nonce: B64.encode(nonce),
+        ciphertext: B64.encode(ct),
+        created_at,
+        tpm_error: tpm_error.clone().unwrap_or_default(),
+    };
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let s = serde_json::to_string_pretty(&env).map_err(|e| format!("serialize token env: {e}"))?;
+    let tmp = path.with_extension("bin.tmp");
+    fs::write(&tmp, s).map_err(|e| format!("write token: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename token: {e}"))?;
+    Ok(SaveOutcome { scheme: env.scheme.clone(), tpm_error })
+}
+
+pub fn load_token(path: &Path) -> Result<String, SecretError> {
+    if !path.exists() { return Err(SecretError::NotFound); }
+    let s = fs::read_to_string(path).map_err(|e| SecretError::Corrupt(e.to_string()))?;
+    let env: TokenEnvelope = serde_json::from_str(&s).map_err(|e| SecretError::Corrupt(e.to_string()))?;
+    let dev_blob = B64.decode(&env.dev_blob).map_err(|e| SecretError::Corrupt(e.to_string()))?;
+    let mut dek = unprotect_token_dek(&env.scheme, &dev_blob)?;
+    let nonce = B64.decode(&env.nonce).map_err(|e| SecretError::Corrupt(e.to_string()))?;
+    let ct = B64.decode(&env.ciphertext).map_err(|e| SecretError::Corrupt(e.to_string()))?;
+    let aad = token_aad(&env);
+    let plain = aes_decrypt(&dek, &aad, &nonce, &ct);
+    dek.zeroize();
+    let plain = plain?;
+    String::from_utf8(plain).map_err(|e| SecretError::Corrupt(e.to_string()))
+}
+
 #[cfg(windows)]
 pub use win::{protect_dek_device_detail, unprotect_dek_device};
+#[cfg(windows)]
+pub use win::{protect_token_dek, unprotect_token_dek};
 #[cfg(windows)]
 pub fn tpm_selftest() -> Result<(), String> { win::tpm_selftest() }
 #[cfg(not(windows))]
@@ -243,11 +317,19 @@ pub fn protect_dek_device_detail(_dek: &[u8]) -> Result<(String, Vec<u8>, Option
 pub fn unprotect_dek_device(_scheme: &str, _blob: &[u8]) -> Result<Vec<u8>, SecretError> {
     Err(SecretError::Unsupported("本平台不支持 TPM/DPAPI".to_string()))
 }
+#[cfg(not(windows))]
+pub fn protect_token_dek(_dek: &[u8]) -> Result<(String, Vec<u8>, Option<String>), String> {
+    Err("本平台不支持 TPM/DPAPI".to_string())
+}
+#[cfg(not(windows))]
+pub fn unprotect_token_dek(_scheme: &str, _blob: &[u8]) -> Result<Vec<u8>, SecretError> {
+    Err(SecretError::Unsupported("本平台不支持 TPM/DPAPI".to_string()))
+}
 
 
 #[cfg(windows)]
 mod win {
-    use super::{SecretError, SCHEME_DPAPI, SCHEME_TPM, APP_ENTROPY, TPM_KEY_NAME};
+    use super::{SecretError, SCHEME_DPAPI, SCHEME_TPM, APP_ENTROPY, TPM_KEY_NAME, TOKEN_TPM_KEY_NAME};
     use std::ffi::c_void;
     use std::ptr;
     use windows::core::{w, PCWSTR};
@@ -267,12 +349,16 @@ mod win {
 
     /// 使用 TPM（Platform Crypto Provider）封 DEK；失败返回 Err 由上层降级。
     fn tpm_protect(dek: &[u8]) -> Result<Vec<u8>, String> {
+        tpm_protect_named(dek, TPM_KEY_NAME)
+    }
+
+    fn tpm_protect_named(dek: &[u8], key_name: &str) -> Result<Vec<u8>, String> {
         unsafe {
             let mut prov = NCRYPT_PROV_HANDLE(0);
             NCryptOpenStorageProvider(&mut prov, w!("Microsoft Platform Crypto Provider"), 0)
                 .map_err(|e| format!("open provider: {e}"))?;
             let result = (|| -> Result<Vec<u8>, String> {
-                let name = to_pcwstr(TPM_KEY_NAME);
+                let name = to_pcwstr(key_name);
                 let mut hkey = NCRYPT_KEY_HANDLE(0);
                 let open = NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0));
                 if let Err(open_err) = open {
@@ -317,12 +403,12 @@ mod win {
         }
     }
 
-    fn tpm_unprotect(blob: &[u8]) -> Result<Vec<u8>, SecretError> {
+    fn tpm_unprotect_named(blob: &[u8], key_name: &str) -> Result<Vec<u8>, SecretError> {
         unsafe {
             let mut prov = NCRYPT_PROV_HANDLE(0);
             NCryptOpenStorageProvider(&mut prov, w!("Microsoft Platform Crypto Provider"), 0)
                 .map_err(|_| SecretError::ForeignMachine)?;
-            let name = to_pcwstr(TPM_KEY_NAME);
+            let name = to_pcwstr(key_name);
             let mut hkey = NCRYPT_KEY_HANDLE(0);
             NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0))
                 .map_err(|_| SecretError::ForeignMachine)?;
@@ -369,8 +455,8 @@ mod win {
         }
     }
 
-    pub fn protect_dek_device_detail(dek: &[u8]) -> Result<(String, Vec<u8>, Option<String>), String> {
-        match tpm_protect(dek) {
+    fn protect_dek_with_key(dek: &[u8], key_name: &str) -> Result<(String, Vec<u8>, Option<String>), String> {
+        match tpm_protect_named(dek, key_name) {
             Ok(b) => Ok((SCHEME_TPM.to_string(), b, None)),
             Err(tpm_err) => {
                 match dpapi_protect(dek) {
@@ -381,16 +467,38 @@ mod win {
         }
     }
 
-    pub fn unprotect_dek_device(scheme: &str, blob: &[u8]) -> Result<Vec<u8>, SecretError> {
-        if scheme == SCHEME_TPM { tpm_unprotect(blob) }
+    fn unprotect_dek_with_key(scheme: &str, blob: &[u8], key_name: &str) -> Result<Vec<u8>, SecretError> {
+        if scheme == SCHEME_TPM { tpm_unprotect_named(blob, key_name) }
         else if scheme == SCHEME_DPAPI { dpapi_unprotect(blob) }
         else { Err(SecretError::Unsupported(format!("未知 scheme: {scheme}"))) }
     }
 
-    pub fn tpm_selftest() -> Result<(), String> { tpm_protect(&[0u8; 32]).map(|_| ()) }
+    pub fn protect_dek_device_detail(dek: &[u8]) -> Result<(String, Vec<u8>, Option<String>), String> {
+        protect_dek_with_key(dek, TPM_KEY_NAME)
+    }
+
+    pub fn unprotect_dek_device(scheme: &str, blob: &[u8]) -> Result<Vec<u8>, SecretError> {
+        unprotect_dek_with_key(scheme, blob, TPM_KEY_NAME)
+    }
+
+    pub fn protect_token_dek(dek: &[u8]) -> Result<(String, Vec<u8>, Option<String>), String> {
+        protect_dek_with_key(dek, TOKEN_TPM_KEY_NAME)
+    }
+
+    pub fn unprotect_token_dek(scheme: &str, blob: &[u8]) -> Result<Vec<u8>, SecretError> {
+        unprotect_dek_with_key(scheme, blob, TOKEN_TPM_KEY_NAME)
+    }
+
+    pub fn tpm_selftest() -> Result<(), String> {
+        tpm_protect(&[0u8; 32]).map(|_| ())?;
+        tpm_protect_named(&[0u8; 32], TOKEN_TPM_KEY_NAME).map(|_| ())
+    }
 
     /// 创建（或打开）持久化 TPM 密钥。需要管理员权限的机器上，由提升后的 `--tpm-init` 进程调用。
-    pub fn tpm_init_key() -> Result<(), String> { tpm_protect(&[0u8; 32]).map(|_| ()) }
+    pub fn tpm_init_key() -> Result<(), String> {
+        tpm_protect(&[0u8; 32]).map(|_| ())?;
+        tpm_protect_named(&[0u8; 32], TOKEN_TPM_KEY_NAME).map(|_| ())
+    }
 
     pub fn delete_tpm_key() -> Result<(), String> {
         unsafe {
@@ -496,6 +604,26 @@ mod tests {
         assert!(matches!(load(&path, None), Err(SecretError::Locked)));
         let back = load(&path, Some("correct horse")).expect("load ok");
         assert_eq!(back.api_key, "sk-pass-1234");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_roundtrip_and_tamper() {
+        let dir = tmpdir("token");
+        let path = dir.join("api-token.bin");
+        let token = "token-abc-123456789012345678901234567890";
+        let outcome = save_token(&path, token).expect("save token");
+        assert!(outcome.scheme == SCHEME_TPM || outcome.scheme == SCHEME_DPAPI);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(token), "token envelope must not contain plaintext token");
+        assert_eq!(load_token(&path).unwrap(), token);
+
+        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut ct = B64.decode(v["ciphertext"].as_str().unwrap()).unwrap();
+        ct[0] ^= 1;
+        v["ciphertext"] = serde_json::Value::String(B64.encode(ct));
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(matches!(load_token(&path), Err(SecretError::Corrupt(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

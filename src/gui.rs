@@ -622,7 +622,7 @@ impl TikuApp {
 
             ui.heading("本机 API 令牌");
             ui.horizontal(|ui| {
-                ui.label("状态: 已启用（随机 32 字节，保存在 api-token）");
+                ui.label("状态: 已启用（随机 32 字节，TPM/DPAPI 加密保存在 api-token.bin）");
                 if ui.button("重新生成 API 令牌").on_hover_text("重新生成后旧 OCS 配置会立即失效，需要重新点击「复制 OCS 配置」").clicked() {
                     match self.state.regenerate_api_token() {
                         Ok(_) => self.status_msg = "API 令牌已重新生成；请重新复制 OCS 配置".to_string(),
@@ -631,6 +631,7 @@ impl TikuApp {
                 }
             });
             ui.small(format!("令牌文件: {}", crate::core::api_token_path(&self.config_path).display()));
+            ui.small("令牌文件换机或换 Windows 用户后无法解密，会自动重新生成，需要重新复制 OCS 配置；旧明文 api-token 会在首次启动时自动加密迁移并删除。");
             ui.small("OCS 配置由顶部「复制 OCS 配置」生成并自动包含令牌；请勿把含令牌的配置发给他人。");
             ui.add_space(6.0);
             ui.separator();

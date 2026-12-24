@@ -16,7 +16,7 @@
 本项目是运行在本机 Windows 上的桌面桥接程序，默认只应监听 `127.0.0.1`。以下内容不建议作为公开 Issue 提交：
 
 - API key、`secrets.bin`、`config.json`；
-- `api-token` 文件，以及包含该令牌的 OCS 配置；
+- `api-token` / `api-token.bin` 文件，以及包含该令牌的 OCS 配置；
 - `data/` 下的缓存、复核记录、`bridge.log`；
 - 其它包含个人设备信息、题目内容或对话内容的文件。
 
@@ -26,4 +26,4 @@
 - 仓库启用 GitHub 的漏洞告警、Dependabot 安全更新、Secret Scanning 与 Push Protection；
 - `main` 分支通过 PR 和 CI 检查后才能合并，开发更新先进入 `pending`。
 - CI 运行测试、release 构建和 RustSec `cargo audit`；GitHub Actions 固定到 commit SHA。
-- 本地 /query 需要 API 令牌，默认只监听回环地址；非回环 baseURL 强制 HTTPS。
+- 本地 /query 需要 API 令牌，令牌用 TPM/DPAPI 加密保存在 api-token.bin；默认只监听回环地址；非回环 baseURL 强制 HTTPS。
