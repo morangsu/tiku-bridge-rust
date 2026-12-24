@@ -796,6 +796,7 @@ impl TikuApp {
             ui.label(format!("配置文件: {}", self.config_path.display()));
             ui.label(format!("数据目录: {}", self.data_dir.display()));
             ui.small("API Key 与启动口令不写入 config.json。修改数据目录相关配置后请重启程序生效。");
+            ui.small("data/ 下的缓存、复核、日志包含题目与答案明文，属于本机敏感数据；请勿公开分享或同步到公共位置，可在状态页清空。");
             ui.add_space(4.0);
             if ui.button("保存配置").clicked() { self.save_config_edit(); }
         });
