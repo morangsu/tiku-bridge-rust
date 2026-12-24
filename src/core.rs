@@ -1,5 +1,5 @@
 use crate::answer::{build_prompt, build_system_prompt, parse_answer, sha1_hex};
-use crate::config::{is_deepseek_endpoint, normalized_reasoning_effort, normalized_thinking_mode, ApiConfig, Config};
+use crate::config::{env_key_name_allowed, is_deepseek_endpoint, normalized_reasoning_effort, normalized_thinking_mode, validate_api_base_url, ApiConfig, Config};
 use crate::secrets::{self, StoredSecrets};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
 pub const CACHE_VERSION: u32 = 4;
+/// 上游 API 响应体上限，防止恶意/异常服务返回超大内容耗尽内存。
+const MAX_UPSTREAM_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > limit as u64 { return Err(format!("response-too-large: content-length={len} 超过上限 {limit}")); }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read-response: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("response-too-large: 超过上限 {limit} 字节"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -111,6 +127,8 @@ pub struct AppData {
     pub review: ReviewStore,
     pub logs: VecDeque<LogEntry>,
     pub replies: VecDeque<ApiReply>,
+    /// 本地 HTTP API 访问令牌；由 api-token 文件加载/生成，不写入 config.json。
+    pub api_token: String,
     pub started_at: Instant,
 }
 
@@ -131,6 +149,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub secrets_path: PathBuf,
     pub secret_status: Mutex<SecretStatus>,
+    /// 从旧 config.json 取出、等待在解锁后迁入 secrets.bin 的明文 key。
+    pub legacy_keys: Mutex<(String, String)>,
     pub http: reqwest::Client,
     pub semaphore: Arc<Mutex<Arc<Semaphore>>>,
 }
@@ -165,19 +185,51 @@ impl AppState {
         let http = reqwest::Client::builder().build().unwrap_or_else(|_| reqwest::Client::new());
         let concurrency = config.concurrency.max(1);
         let secrets_path = secrets::secrets_path(&config_path);
+        let (api_token, token_error) = load_or_create_api_token(&config_path);
         let status = match secrets::read_meta(&secrets_path) {
             Some(m) => SecretStatus { exists: true, scheme: m.scheme, passphrase: m.passphrase, unlocked: false, error: None, tpm_error: m.tpm_error },
             None => SecretStatus::default(),
         };
-        Self {
-            data: Arc::new(Mutex::new(AppData { config, stats: Stats::default(), cache, review, logs, replies: VecDeque::new(), started_at: Instant::now() })),
+        let state = Self {
+            data: Arc::new(Mutex::new(AppData { config, stats: Stats::default(), cache, review, logs, replies: VecDeque::new(), api_token, started_at: Instant::now() })),
             config_path,
             data_dir,
             secrets_path,
             secret_status: Mutex::new(status),
+            legacy_keys: Mutex::new((String::new(), String::new())),
             http,
             semaphore: Arc::new(Mutex::new(Arc::new(Semaphore::new(concurrency)))),
+        };
+        if let Some(err) = token_error {
+            state.log_event("warn", "api-token-save-failed", json!({"error": err}));
         }
+        state
+    }
+
+    pub fn api_token(&self) -> String {
+        self.data.lock().unwrap().api_token.clone()
+    }
+
+    /// 常量时间比较，避免通过响应时间猜测 token。
+    pub fn token_matches(&self, supplied: &str) -> bool {
+        let expected = self.api_token();
+        let a = expected.as_bytes();
+        let b = supplied.as_bytes();
+        if a.is_empty() || a.len() != b.len() { return false; }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) { diff |= x ^ y; }
+        diff == 0
+    }
+
+    /// 重新生成 API 访问令牌并写回 api-token 文件；旧 OCS 配置需重新复制。
+    pub fn regenerate_api_token(&self) -> Result<String, String> {
+        let token = secrets::random_token()?;
+        let path = api_token_path(&self.config_path);
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| format!("创建令牌目录失败: {e}"))?; }
+        fs::write(&path, &token).map_err(|e| format!("写入 api-token 失败: {e}"))?;
+        self.data.lock().unwrap().api_token = token.clone();
+        self.log_event("info", "api-token-regenerated", json!({}));
+        Ok(token)
     }
 
     pub fn save_config(&self, cfg: &Config) -> Result<(), String> {
@@ -201,7 +253,25 @@ impl AppState {
     /// 尝试用口令/无口令解锁 secrets.bin。成功则把密钥合并进内存配置。
     pub fn unlock_secrets(&self, passphrase: Option<&str>) -> Result<(), String> {
         match secrets::load(&self.secrets_path, passphrase) {
-            Ok(data) => {
+            Ok(mut data) => {
+                let legacy = self.legacy_keys.lock().unwrap().clone();
+                let mut migrated = false;
+                if data.api_key.trim().is_empty() && !legacy.0.trim().is_empty() {
+                    data.api_key = legacy.0.clone();
+                    migrated = true;
+                }
+                if data.vision_api_key.trim().is_empty() && !legacy.1.trim().is_empty() {
+                    data.vision_api_key = legacy.1.clone();
+                    migrated = true;
+                }
+                if migrated {
+                    // 旧 config.json 的明文 key 只有在 secrets.bin 缺少对应项时才迁入；
+                    // 保存失败则不把状态标记为已解锁，避免用户误以为迁移成功。
+                    let outcome = secrets::save(&self.secrets_path, &data, passphrase)
+                        .map_err(|e| format!("迁移旧明文 key 失败: {e}"))?;
+                    self.log_event("info", "legacy-key-migrated", json!({"scheme": outcome.scheme}));
+                }
+                *self.legacy_keys.lock().unwrap() = (String::new(), String::new());
                 self.apply_secret_to_memory(&data);
                 let scheme = {
                     let mut st = self.secret_status.lock().unwrap();
@@ -226,6 +296,7 @@ impl AppState {
     pub fn save_secrets(&self, api_key: &str, vision_key: &str, passphrase: Option<&str>) -> Result<secrets::SaveOutcome, String> {
         let data = StoredSecrets { api_key: api_key.trim().to_string(), vision_api_key: vision_key.trim().to_string() };
         let outcome = secrets::save(&self.secrets_path, &data, passphrase)?;
+        *self.legacy_keys.lock().unwrap() = (String::new(), String::new());
         self.apply_secret_to_memory(&data);
         let meta = secrets::read_meta(&self.secrets_path);
         {
@@ -247,6 +318,7 @@ impl AppState {
     pub fn reset_secrets(&self) -> Result<(), String> {
         secrets::delete(&self.secrets_path)?;
         { let mut d = self.data.lock().unwrap(); d.config.api.api_key.clear(); d.config.vision.api_key.clear(); }
+        *self.legacy_keys.lock().unwrap() = (String::new(), String::new());
         *self.secret_status.lock().unwrap() = SecretStatus::default();
         Ok(())
     }
@@ -254,6 +326,20 @@ impl AppState {
     /// 启动时尝试自动解锁；必要时把旧 config.json 明文 key 迁移进 secrets.bin。
     pub fn auto_unlock(&self) {
         if self.secrets_path.exists() {
+            // secrets.bin 已存在时，不再允许旧 config.json 的明文 key 参与请求：
+            // 先把它从内存/磁盘移走，留在内存里等待解锁后迁入 secrets.bin。
+            let (legacy_api, legacy_vis) = {
+                let mut d = self.data.lock().unwrap();
+                (std::mem::take(&mut d.config.api.api_key), std::mem::take(&mut d.config.vision.api_key))
+            };
+            if !legacy_api.trim().is_empty() || !legacy_vis.trim().is_empty() {
+                *self.legacy_keys.lock().unwrap() = (legacy_api, legacy_vis);
+                let cfg = { self.data.lock().unwrap().config.clone() };
+                match self.save_config(&cfg) {
+                    Ok(_) => self.log_event("warn", "legacy-key-cleared", json!({"source": "config.json"})),
+                    Err(e) => self.log_event("warn", "legacy-key-clear-failed", json!({"error": e})),
+                }
+            }
             let meta = secrets::read_meta(&self.secrets_path);
             let need_pw = meta.as_ref().map(|m| m.passphrase).unwrap_or(false);
             if need_pw {
@@ -378,6 +464,32 @@ fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, keep_files: usize) {
     let _ = fs::rename(log_file, rotated_log_path(log_file, 1));
 }
 
+pub fn api_token_path(config_path: &Path) -> PathBuf {
+    config_path.parent().map(|p| p.join("api-token")).unwrap_or_else(|| PathBuf::from("api-token"))
+}
+
+fn valid_api_token(token: &str) -> bool {
+    token.len() >= 32 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 令牌单独放在 config.json 同目录的 api-token 文件，不写入 config.json，
+/// 避免与旧配置明文 API Key 的迁移/清理逻辑互相影响。
+fn load_or_create_api_token(config_path: &Path) -> (String, Option<String>) {
+    let path = api_token_path(config_path);
+    if let Ok(s) = fs::read_to_string(&path) {
+        let t = s.trim();
+        if valid_api_token(t) { return (t.to_string(), None); }
+    }
+    match secrets::random_token() {
+        Ok(token) => {
+            if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+            let err = fs::write(&path, &token).err().map(|e| format!("写入 api-token 失败: {e}"));
+            (token, err)
+        }
+        Err(e) => (String::new(), Some(format!("生成 API token 失败: {e}"))),
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -401,7 +513,7 @@ fn redact(msg: &str, key: &str) -> String {
 }
 
 fn key_from_fields(api_key: &str, api_key_env: &str) -> String {
-    if !api_key_env.is_empty() {
+    if !api_key_env.is_empty() && env_key_name_allowed(api_key_env) {
         if let Ok(v) = std::env::var(api_key_env) {
             if !v.trim().is_empty() { return v; }
         }
@@ -499,6 +611,7 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
     let p = provider_for(config, images);
     if p.api_key.is_empty() { return Err("missing-api-key".to_string()); }
     if p.model.is_empty() { return Err("missing-model".to_string()); }
+    validate_api_base_url(&p.base_url, config.allow_insecure_http)?;
     let base = p.base_url.trim_end_matches('/');
     let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{}/chat/completions", base) };
     let prompt = build_prompt(title, options, qtype, !images.is_empty());
@@ -545,7 +658,10 @@ async fn call_llm(state: &AppState, title: &str, options: &[String], qtype: &str
         }
     };
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = match read_body_limited(resp, MAX_UPSTREAM_BODY_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => return Err(redact(&e, &p.api_key)),
+    };
     let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = json.get("error").and_then(|e| e.get("message")).and_then(|v| v.as_str())
@@ -928,6 +1044,73 @@ mod log_time_tests {
         assert_eq!(d.replies.front().unwrap().title, "q1");
         assert_eq!(d.replies.back().unwrap().title, "q2");
         drop(d);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_token_is_generated_persisted_and_regenerated() {
+        let dir = std::env::temp_dir().join(format!("tiku-token-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let state = AppState::new(Config::default(), config_path.clone(), dir.clone());
+        let token = state.api_token();
+        assert!(token.len() >= 32);
+        assert!(state.token_matches(&token));
+        assert!(!state.token_matches(""));
+        assert!(!state.token_matches("wrong"));
+        assert!(api_token_path(&config_path).exists());
+        let saved = fs::read_to_string(api_token_path(&config_path)).unwrap();
+        assert_eq!(saved.trim(), token);
+
+        let token2 = state.regenerate_api_token().unwrap();
+        assert_ne!(token, token2);
+        assert!(state.token_matches(&token2));
+        assert!(!state.token_matches(&token));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_key_is_removed_when_secrets_exist() {
+        let dir = std::env::temp_dir().join(format!("tiku-legacy-clear-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let state = AppState::new(Config::default(), config_path.clone(), dir.clone());
+        state.save_secrets("secret-key", "", None).unwrap();
+        let mut cfg = Config::default();
+        cfg.api.api_key = "plain-key".to_string();
+        crate::config::save_config(&config_path, &cfg).unwrap();
+        let state2 = AppState::new(cfg, config_path.clone(), dir.clone());
+        state2.auto_unlock();
+        let disk = fs::read_to_string(&config_path).unwrap();
+        assert!(!disk.contains("plain-key"), "legacy plaintext key must be removed from config.json");
+        let d = state2.data.lock().unwrap();
+        assert_eq!(d.config.api.api_key, "secret-key");
+        drop(d);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_key_migrates_into_empty_secret() {
+        let dir = std::env::temp_dir().join(format!("tiku-legacy-migrate-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let state = AppState::new(Config::default(), config_path.clone(), dir.clone());
+        state.save_secrets("", "", None).unwrap();
+        let mut cfg = Config::default();
+        cfg.api.api_key = "plain-key".to_string();
+        crate::config::save_config(&config_path, &cfg).unwrap();
+        let state2 = AppState::new(cfg, config_path.clone(), dir.clone());
+        state2.auto_unlock();
+        let d = state2.data.lock().unwrap();
+        assert_eq!(d.config.api.api_key, "plain-key");
+        drop(d);
+        let disk = fs::read_to_string(&config_path).unwrap();
+        assert!(!disk.contains("plain-key"));
+        let loaded = crate::secrets::load(&state2.secrets_path, None).unwrap();
+        assert_eq!(loaded.api_key, "plain-key");
         let _ = fs::remove_dir_all(&dir);
     }
 }

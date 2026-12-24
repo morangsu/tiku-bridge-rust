@@ -8,6 +8,10 @@ pub struct Config {
     pub port: u16,
     pub host: String,
     pub data_dir: String,
+    /// 默认只允许 HTTPS 或回环 HTTP；显式开启后允许把 API Key 发往非回环 HTTP 地址（不安全）。
+    pub allow_insecure_http: bool,
+    /// 默认拒绝非回环监听；显式开启后才允许 0.0.0.0/局域网地址。
+    pub allow_remote_bind: bool,
     pub api: ApiConfig,
     pub vision: VisionConfig,
     pub concurrency: usize,
@@ -22,6 +26,8 @@ impl Default for Config {
             port: 8321,
             host: "127.0.0.1".to_string(),
             data_dir: "data".to_string(),
+            allow_insecure_http: false,
+            allow_remote_bind: false,
             api: ApiConfig::default(),
             vision: VisionConfig::default(),
             concurrency: 3,
@@ -207,6 +213,70 @@ pub fn is_deepseek_endpoint(base_url: &str) -> bool {
     host == "api.deepseek.com" || host.ends_with(".deepseek.com")
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    if h.is_empty() || h == "localhost" {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+fn host_from_url(url: &str) -> String {
+    let lower = url.trim().to_lowercase();
+    let without_scheme = lower.split_once("://").map(|(_, rest)| rest).unwrap_or(&lower);
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .last()
+        .unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') { return authority[..end + 2].to_string(); }
+    }
+    authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 非回环地址必须使用 HTTPS，避免 API Key 以明文发送。
+pub fn validate_api_base_url(base_url: &str, allow_insecure_http: bool) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() { return Ok(()); }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("https://") { return Ok(()); }
+    if lower.starts_with("http://") {
+        if allow_insecure_http || is_loopback_host(&host_from_url(trimmed)) { return Ok(()); }
+        return Err(format!("baseURL 使用明文 HTTP 且不是本机地址（{trimmed}）；请改用 HTTPS，或在配置中显式允许不安全 HTTP"));
+    }
+    Err(format!("baseURL 必须以 https:// 开头（本机调试可用 http://127.0.0.1）: {trimmed}"))
+}
+
+/// 环境变量名只允许 DEEPSEEK_* / TIKU_* 前缀，防止把任意环境变量当作 Bearer token 发往外部。
+pub fn env_key_name_allowed(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() { return true; }
+    let upper = n.to_uppercase();
+    (upper.starts_with("DEEPSEEK_") || upper.starts_with("TIKU_"))
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub fn validate_config(cfg: &Config) -> Result<(), String> {
+    validate_api_base_url(&cfg.api.base_url, cfg.allow_insecure_http)?;
+    if !cfg.vision.base_url.trim().is_empty() {
+        validate_api_base_url(&cfg.vision.base_url, cfg.allow_insecure_http)?;
+    }
+    if !env_key_name_allowed(&cfg.api.api_key_env) {
+        return Err(format!("apiKeyEnv 只允许 DEEPSEEK_* 或 TIKU_* 变量名: {}", cfg.api.api_key_env));
+    }
+    if !env_key_name_allowed(&cfg.vision.api_key_env) {
+        return Err(format!("vision.apiKeyEnv 只允许 DEEPSEEK_* 或 TIKU_* 变量名: {}", cfg.vision.api_key_env));
+    }
+    Ok(())
+}
+
 pub fn normalized_thinking_mode(mode: &str) -> &'static str {
     match mode.trim().to_lowercase().as_str() {
         "enabled" | "on" | "true" => "enabled",
@@ -266,7 +336,7 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
     fs::write(path, s).map_err(|e| format!("write config: {e}"))
 }
 
-pub fn ocs_config(port: u16) -> String {
+pub fn ocs_config(port: u16, token: &str) -> String {
     let base = format!("http://127.0.0.1:{}", port);
     let v = serde_json::json!([{
         "name": "本地AI桥接",
@@ -279,6 +349,7 @@ pub fn ocs_config(port: u16) -> String {
             "title": concat!("$", "{title}"),
             "options": concat!("$", "{options}"),
             "type": concat!("$", "{type}"),
+            "token": token,
             "images": { "handler": "return (env) => env.images" }
         },
         "handler": "return (res) => res.code===1 ? [res.q, res.a] : undefined"
@@ -300,6 +371,8 @@ mod tests {
         assert_eq!(cfg.api.max_tokens, 8192);
         assert_eq!(cfg.api.timeout_ms, 55000);
         assert_eq!(cfg.concurrency, 3);
+        assert!(!cfg.allow_insecure_http);
+        assert!(!cfg.allow_remote_bind);
         assert_eq!(cfg.log.preview_chars, 80);
         assert_eq!(cfg.log.max_lines, 500);
         assert_eq!(cfg.log.max_bytes, 5 * 1024 * 1024);
@@ -359,5 +432,45 @@ mod tests {
         assert_eq!(cfg.keep_files, 3);
         assert!(cfg.record_replies);
         assert_eq!(cfg.max_replies, 50);
+    }
+
+    #[test]
+    fn recognizes_loopback_hosts() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.1.2.3"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.10"));
+        assert!(!is_loopback_host("example.com"));
+    }
+
+    #[test]
+    fn validates_base_urls_and_env_names() {
+        assert!(validate_api_base_url("https://api.deepseek.com", false).is_ok());
+        assert!(validate_api_base_url("http://127.0.0.1:9000/v1", false).is_ok());
+        assert!(validate_api_base_url("http://192.168.1.2:9000/v1", false).is_err());
+        assert!(validate_api_base_url("http://192.168.1.2:9000/v1", true).is_ok());
+        assert!(validate_api_base_url("ftp://example.com", false).is_err());
+        assert!(validate_api_base_url("", false).is_ok());
+
+        assert!(env_key_name_allowed(""));
+        assert!(env_key_name_allowed("DEEPSEEK_API_KEY"));
+        assert!(env_key_name_allowed("TIKU_VISION_KEY"));
+        assert!(!env_key_name_allowed("AWS_SECRET_ACCESS_KEY"));
+        assert!(!env_key_name_allowed("DEEPSEEK_API_KEY;rm"));
+
+        let mut cfg = Config::default();
+        assert!(validate_config(&cfg).is_ok());
+        cfg.api.api_key_env = "AWS_SECRET_ACCESS_KEY".to_string();
+        assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn ocs_config_contains_token() {
+        let s = ocs_config(8321, "test-token-value");
+        assert!(s.contains("\"token\": \"test-token-value\""));
+        assert!(s.contains("http://127.0.0.1:8321/query"));
     }
 }

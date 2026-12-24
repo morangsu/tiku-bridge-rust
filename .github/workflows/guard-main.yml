@@ -18,11 +18,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/github-script@v9
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             if (context.eventName === 'pull_request') {
               const pr = context.payload.pull_request;
+              if (pr.head.repo?.full_name !== pr.base.repo?.full_name) {
+                core.setFailed(`PR #${pr.number} 来自 fork（${pr.head.repo?.full_name}），不允许合并到 main。`);
+                return;
+              }
               if (pr.head.ref !== 'pending') {
                 core.setFailed(`PR #${pr.number} 的来源分支是 ${pr.head.ref}，约定只接受 pending → main。`);
                 return;

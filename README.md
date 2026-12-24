@@ -17,14 +17,15 @@ OCS 与 AI API 之间的 Rust 桥接，带桌面 GUI。旧版 Node 版 Tiku-Brid
 - **日志与最近回复**：data/bridge.log 为 JSON Lines；默认单文件 5 MB 自动轮转为 bridge.log.1 ... .3，界面只加载最近 500 行；previewChars 控制题干预览长度。状态页可打开日志目录或清空日志（含轮转备份）。默认在内存保留最近 50 条完整 API 回复（content / reasoning_content / usage），可在配置页关闭或调整条数；不写入磁盘，退出即清空。
 - **图片题**：OCS 传 images 时按 OpenAI 兼容 image_url 发送；可单独配置 vision provider。
 - **并发**：默认 3，可配置；建议保持 3 以降低触发 API 限流的概率。
-- **key 安全**：key 存入本机加密的 secrets.bin（TPM 首选、DPAPI 降级）或环境变量，不写入 config.json，不进 exe、不进日志、不进 OCS 配置；错误信息里的 key 替换为 ***。
+- **key 安全**：key 存入本机加密的 secrets.bin（TPM 首选、DPAPI 降级）或环境变量，不写入 config.json，不进 exe、不进日志、不进 OCS 配置；错误信息里的 key 替换为 ***。OCS 配置里只包含本机随机 API 令牌（api-token），不包含 API Key。
+- **本机接口安全**：/query 必须携带本机 API 令牌（请求体 token 字段或 X-Tiku-Token 请求头）；默认只监听回环地址；不发送浏览器 CORS 头；非回环 baseURL 强制 HTTPS；apiKeyEnv 只接受 DEEPSEEK_* / TIKU_* 变量名；上游响应体上限 4 MB。
 
 ## 使用
 
 1. 从 GitHub Releases 下载 `Tiku-Bridge-Rust-<tag>-windows-x64.zip`，解压后双击 `Tiku-Bridge.exe` 直接运行（release 版已切成 Windows GUI 子系统，不弹命令行窗口）；也可双击 `start.vbs`（同样无黑框，首次会复制 config.json）。`start.cmd` 仍保留给需要看控制台的场景。
 2. 设置 key：环境变量 DEEPSEEK_API_KEY，或在 GUI 配置页「密钥（本机加密）」区填写并保存。
 3. GUI 会自动在 127.0.0.1:8321 启动 HTTP 服务；顶部可停止/启动。
-4. 点「复制 OCS 配置」（或运行 dist/copy-ocs.cmd），粘贴到 OCS 的 通用 → 全局设置 → 题库配置，只留这一个源并关闭 OCS 题库缓存。
+4. 在 GUI 顶部点「复制 OCS 配置」，粘贴到 OCS 的 通用 → 全局设置 → 题库配置，只留这一个源并关闭 OCS 题库缓存。配置包含本机随机 API 令牌，必须由 GUI 生成（dist/copy-ocs.cmd 仅提示操作，不再复制静态模板）。
 
 无界面模式（用于脚本/测试；release exe 无控制台，输出写入 data/bridge.log）：
 
@@ -76,7 +77,7 @@ API key 不再写入 config.json。运行时在 GUI 的「配置 → 密钥（�
 
 - GUI 启动时自动弹出解锁窗口，输入口令并解锁后才会启动本地 HTTP 服务；也可稍后在顶部「解锁密钥」或配置页解锁；
 - 无界面模式用环境变量 `TIKU_PASSPHRASE`；
-- 口令遗忘则无法解密，只能「重置密钥」重新填写。
+- 口令遗忘则无法解密，只能「重置密钥」重新填写。重置会删除 secrets.bin；TPM 方案下同时尝试删除持久 TPM 密钥。若之前有旧 secrets.bin 备份，且备份未启用口令，旧副本可能仍可解密，请一并清理或轮换 API Key；DPAPI 方案下同用户旧副本无法远程撤销。
 
 ### 优先级
 
@@ -90,7 +91,9 @@ API key 不再写入 config.json。运行时在 GUI 的「配置 → 密钥（�
 ## 已知边界
 
 - 填空题的空数 OCS 不传给题库；按题干空位标记估算，问答题按单答案处理；多空题数量不符会进复核页。
-- 本地服务只监听 127.0.0.1，但 /query 的 CORS 是 *（为了兼容 OCS），不要暴露到公网。
+- 默认只监听 127.0.0.1，/query 需要本机 API 令牌；仍不建议把监听地址改成 0.0.0.0（需显式勾选「允许非回环地址监听」）。OCS 的 GM_xmlhttpRequest 不需要 CORS 头。
+- 缓存、复核、日志和最近回复会包含题目与答案内容，属于本机敏感数据：默认明文保存在 data/ 与内存中；不要公开分享、提交或同步到公共位置。可随时在状态页清空缓存/日志，最近回复仅内存且退出即清空。
+- 旧 config.json 中残留的明文 API Key：启动时若发现 secrets.bin 已存在，会立即把明文 key 从 config.json 清除并暂存内存，解锁后再迁入 secrets.bin；headless 模式在密钥未解锁时会拒绝启动。
 - 同 Windows 用户下的其他进程仍可能被用来调用系统接口解密（本机自动读取的固有限制）；但密钥文件被拷走无法解密。
 - DeepSeek 官方 API 的视觉能力以官方文档为准；vision 可指向任意 OpenAI 兼容服务。
 - exe 未签名，SmartScreen 可能提示未知发布者。

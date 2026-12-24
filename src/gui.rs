@@ -1,4 +1,4 @@
-use crate::config::{is_deepseek_endpoint, ocs_config, Config};
+use crate::config::{is_deepseek_endpoint, is_loopback_host, ocs_config, validate_config, Config};
 use crate::core::{self, api_key_configured, AppState};
 use eframe::egui;
 use std::net::SocketAddr;
@@ -79,10 +79,11 @@ fn run_tpm_init_elevated() -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe = std::env::current_exe().map_err(|e| format!("获取 exe 路径失败: {e}"))?;
+    let nonce = crate::secrets::random_token().map_err(|e| format!("生成临时文件名失败: {e}"))?;
     let result_path = std::env::temp_dir().join(format!(
         "tiku-tpm-init-{}-{}.txt",
         std::process::id(),
-        chrono::Utc::now().timestamp_millis()
+        &nonce[..32]
     ));
     let params = format!("--tpm-init --tpm-init-result \"{}\"", result_path.display());
     let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
@@ -225,9 +226,19 @@ impl TikuApp {
 
     fn start_server(&mut self) {
         if self.server.running { return; }
+        if self.secret_locked() {
+            self.server.error = Some("密钥未解锁：请先输入启动口令，未解锁前不会启动本地服务".to_string());
+            self.status_msg = "密钥未解锁：请先输入启动口令".to_string();
+            return;
+        }
         let bind_start = std::time::Instant::now();
         let config = { let d = self.state.data.lock().unwrap(); d.config.clone() };
         let host = if config.host.trim().is_empty() { "127.0.0.1".to_string() } else { config.host.clone() };
+        if !is_loopback_host(&host) && !config.allow_remote_bind {
+            self.server.error = Some(format!("监听地址 {} 不是回环地址；如确需对外监听，请在配置页勾选「允许非回环监听」并保存", host));
+            self.status_msg = "拒绝绑定非回环地址".to_string();
+            return;
+        }
         let addr_str = format!("{}:{}", host, config.port);
         let addr: SocketAddr = match addr_str.parse() {
             Ok(a) => a,
@@ -277,8 +288,13 @@ impl TikuApp {
             }
             if ui.button("复制 OCS 配置").clicked() {
                 let port = { let d = self.state.data.lock().unwrap(); d.config.port };
-                ui.ctx().copy_text(ocs_config(port));
-                self.status_msg = "已复制 OCS 配置到剪贴板".to_string();
+                let token = self.state.api_token();
+                if token.is_empty() {
+                    self.status_msg = "API 令牌为空（无法生成 api-token），请检查目录写入权限".to_string();
+                } else {
+                    ui.ctx().copy_text(ocs_config(port, &token));
+                    self.status_msg = "已复制 OCS 配置到剪贴板（含本机 API 令牌，请勿公开分享）".to_string();
+                }
             }
             if let Some(err) = &self.server.error {
                 ui.colored_label(egui::Color32::from_rgb(224, 108, 108), err);
@@ -498,6 +514,10 @@ impl TikuApp {
     }
 
     fn save_config_edit(&mut self) {
+        if let Err(e) = validate_config(&self.config_edit) {
+            self.status_msg = format!("配置未保存: {e}");
+            return;
+        }
         let (old_port, old_host) = {
             let d = self.state.data.lock().unwrap();
             (d.config.port, d.config.host.clone())
@@ -553,10 +573,12 @@ impl TikuApp {
                 ui.label("监听地址"); ui.text_edit_singleline(&mut self.config_edit.host); ui.end_row();
                 ui.label("端口"); ui.add(egui::DragValue::new(&mut self.config_edit.port).range(1024..=65535)); ui.end_row();
                 ui.label("并发"); ui.add(egui::DragValue::new(&mut self.config_edit.concurrency).range(1..=32)); ui.end_row();
+                ui.label("远程监听"); ui.checkbox(&mut self.config_edit.allow_remote_bind, "允许非回环地址监听（高风险）"); ui.end_row();
                 ui.label("缓存"); ui.checkbox(&mut self.config_edit.cache.enabled, "启用缓存"); ui.end_row();
                 ui.label("复核"); ui.checkbox(&mut self.config_edit.review.enabled, "启用复核记录"); ui.end_row();
             });
-            ui.small("默认并发 3；过高可能触发 API 限流。监听地址默认 127.0.0.1；改成 0.0.0.0 前请评估暴露风险。");
+            ui.small("默认并发 3；过高可能触发 API 限流。默认只允许回环地址（127.0.0.1 / localhost / ::1）；非回环地址必须显式勾选「允许非回环地址监听」，仍会要求 /query 携带 API 令牌。");
+            ui.small("本机 HTTP 接口没有浏览器 CORS 头，且 /query 需要 API 令牌；令牌保存在同目录 api-token 文件，不写入 config.json。");
             ui.add_space(6.0);
             ui.separator();
 
@@ -565,6 +587,7 @@ impl TikuApp {
                 ui.label("baseURL"); ui.text_edit_singleline(&mut self.config_edit.api.base_url); ui.end_row();
                 ui.label("model"); ui.text_edit_singleline(&mut self.config_edit.api.model); ui.end_row();
                 ui.label("apiKeyEnv"); ui.text_edit_singleline(&mut self.config_edit.api.api_key_env); ui.end_row();
+                ui.label("HTTPS"); ui.checkbox(&mut self.config_edit.allow_insecure_http, "允许非回环明文 HTTP（不推荐）"); ui.end_row();
                 ui.label("timeoutMs"); ui.add(egui::DragValue::new(&mut self.config_edit.api.timeout_ms).range(1000..=60000)); ui.end_row();
                 ui.label("maxTokens"); ui.add(egui::DragValue::new(&mut self.config_edit.api.max_tokens).range(64..=32768)); ui.end_row();
                 ui.label("temperature"); ui.add(egui::DragValue::new(&mut self.config_edit.api.temperature).range(0.0..=1.0).speed(0.05)); ui.end_row();
@@ -592,7 +615,23 @@ impl TikuApp {
             }
             ui.small("DeepSeek 官方当前模型：deepseek-flash（默认，支持思考与视觉）/ deepseek-v4-pro（更强，仅文本）。");
             ui.small("思考模式「自动」只对 DeepSeek 官方地址发送 thinking / reasoning_effort；使用第三方兼容地址时可手动开启。high 更准但更慢，思考模式下 temperature 不生效。");
+            ui.small("baseURL 非本机地址时强制 HTTPS；apiKeyEnv 只接受 DEEPSEEK_* 或 TIKU_* 变量名，避免把其他环境变量当作密钥发送。");
             ui.small("API Key 不写入 config.json；在下方「密钥（本机加密）」区保存。");
+            ui.add_space(6.0);
+            ui.separator();
+
+            ui.heading("本机 API 令牌");
+            ui.horizontal(|ui| {
+                ui.label("状态: 已启用（随机 32 字节，保存在 api-token）");
+                if ui.button("重新生成 API 令牌").on_hover_text("重新生成后旧 OCS 配置会立即失效，需要重新点击「复制 OCS 配置」").clicked() {
+                    match self.state.regenerate_api_token() {
+                        Ok(_) => self.status_msg = "API 令牌已重新生成；请重新复制 OCS 配置".to_string(),
+                        Err(e) => self.status_msg = format!("重新生成失败: {e}"),
+                    }
+                }
+            });
+            ui.small(format!("令牌文件: {}", crate::core::api_token_path(&self.config_path).display()));
+            ui.small("OCS 配置由顶部「复制 OCS 配置」生成并自动包含令牌；请勿把含令牌的配置发给他人。");
             ui.add_space(6.0);
             ui.separator();
 

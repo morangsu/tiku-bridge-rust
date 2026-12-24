@@ -15,7 +15,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag is on main
+        shell: pwsh
+        run: |
+          git fetch origin main --no-tags
+          if (-not (git merge-base --is-ancestor $env:GITHUB_SHA origin/main)) {
+            Write-Error "tag $env:GITHUB_REF_NAME points to a commit that is not on main"
+            exit 1
+          }
 
       - name: Toolchain
         run: |
@@ -31,7 +42,11 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
+            Write-Error "invalid tag name: $tag"
+            exit 1
+          }
           $name = "Tiku-Bridge-Rust-$tag-windows-x64"
           $out = "release/$name"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -50,6 +65,8 @@ jobs:
             "$zipHash  $name.zip"
             "$exeHash  Tiku-Bridge.exe"
           ) | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
+        env:
+          TAG: ${{ github.ref_name }}
 
       - name: Publish release
         env:

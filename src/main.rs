@@ -22,7 +22,18 @@ fn main() {
         };
         if let Some(pos) = args.iter().position(|a| a == "--tpm-init-result") {
             if let Some(path) = args.get(pos + 1) {
-                let _ = std::fs::write(path, &result);
+                // 只允许在系统临时目录内新建结果文件；已存在（可能被预置为链接/重解析点）则拒绝写入。
+                let path = PathBuf::from(path);
+                let in_temp = match (path.parent(), std::env::temp_dir().canonicalize()) {
+                    (Some(parent), Ok(temp)) => parent.canonicalize().map(|p| p == temp).unwrap_or(false),
+                    _ => false,
+                };
+                if in_temp {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                        let _ = f.write_all(result.as_bytes());
+                    }
+                }
             }
         }
         std::process::exit(if result == "OK" { 0 } else { 1 });
@@ -49,6 +60,20 @@ fn main() {
     state.auto_unlock();
     state.log_event("info", "auto-unlock", serde_json::json!({"ms": unlock_start.elapsed().as_millis() as u64}));
     if headless {
+        let locked = {
+            let st = state.secret_status();
+            st.exists && st.passphrase && !st.unlocked
+        };
+        if locked {
+            state.log_event("error", "secrets-locked-headless", serde_json::json!({"reason": "passphrase-required"}));
+            eprintln!("密钥已锁定：无界面模式请设置 TIKU_PASSPHRASE，或在 GUI 解锁后再用 headless。");
+            std::process::exit(1);
+        }
+        if !config::is_loopback_host(&cfg.host) && !cfg.allow_remote_bind {
+            state.log_event("error", "bind-rejected", serde_json::json!({"host": cfg.host}));
+            eprintln!("拒绝监听非回环地址 {}：如确需对外监听，请在配置中设置 allowRemoteBind=true。", cfg.host);
+            std::process::exit(1);
+        }
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
             let host = if cfg.host.trim().is_empty() { "127.0.0.1".to_string() } else { cfg.host.clone() };

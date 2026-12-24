@@ -3,6 +3,8 @@
   "port": 8321,
   "host": "127.0.0.1",
   "dataDir": "data",
+  "allowInsecureHttp": false,
+  "allowRemoteBind": false,
   "api": {
     "baseURL": "https://api.deepseek.com",
     "model": "deepseek-flash",

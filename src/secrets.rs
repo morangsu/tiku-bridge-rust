@@ -100,6 +100,11 @@ fn rand_bytes(n: usize) -> Result<Vec<u8>, String> {
     Ok(v)
 }
 
+/// 生成本地 HTTP API 的访问令牌（32 字节随机数的十六进制表示）。
+pub fn random_token() -> Result<String, String> {
+    Ok(hex::encode(rand_bytes(32)?))
+}
+
 fn nonce12(bytes: &[u8]) -> Result<[u8; 12], String> {
     if bytes.len() != 12 { return Err("nonce 长度错误".to_string()); }
     let mut a = [0u8; 12];
@@ -207,9 +212,15 @@ pub fn load(path: &Path, passphrase: Option<&str>) -> Result<StoredSecrets, Secr
 }
 
 pub fn delete(path: &Path) -> Result<(), String> {
+    let scheme = read_meta(path).map(|m| m.scheme);
     if path.exists() { fs::remove_file(path).map_err(|e| format!("删除密钥文件失败: {e}"))?; }
     #[cfg(windows)]
-    { let _ = crate::secrets::win::delete_tpm_key(); }
+    {
+        // 只有 TPM 方案才有可撤销的机器级持久密钥；DPAPI 方案无法撤销同用户旧副本。
+        if scheme.as_deref() == Some(SCHEME_TPM) {
+            crate::secrets::win::delete_tpm_key()?;
+        }
+    }
     Ok(())
 }
 
@@ -240,13 +251,13 @@ mod win {
     use std::ffi::c_void;
     use std::ptr;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL, NTE_BAD_KEYSET, NTE_NOT_FOUND};
     use windows::Win32::Security::Cryptography::{
         BCRYPT_OAEP_PADDING_INFO, CRYPT_INTEGER_BLOB, CERT_KEY_SPEC, CryptProtectData,
-        CryptUnprotectData, NCryptCreatePersistedKey, NCryptDecrypt, NCryptEncrypt,
+        CryptUnprotectData, NCryptCreatePersistedKey, NCryptDecrypt, NCryptDeleteKey, NCryptEncrypt,
         NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
         NCryptSetProperty, NCRYPT_FLAGS, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE,
-        NCRYPT_LENGTH_PROPERTY, NCRYPT_OVERWRITE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG,
+        NCRYPT_LENGTH_PROPERTY, NCRYPT_PAD_OAEP_FLAG,
         NCRYPT_PROV_HANDLE, CRYPTPROTECT_UI_FORBIDDEN,
     };
 
@@ -260,32 +271,49 @@ mod win {
             let mut prov = NCRYPT_PROV_HANDLE(0);
             NCryptOpenStorageProvider(&mut prov, w!("Microsoft Platform Crypto Provider"), 0)
                 .map_err(|e| format!("open provider: {e}"))?;
-            let name = to_pcwstr(TPM_KEY_NAME);
-            let mut hkey = NCRYPT_KEY_HANDLE(0);
-            let open = NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0));
-            if open.is_err() {
-                let alg = to_pcwstr("RSA");
-                NCryptCreatePersistedKey(
-                    prov, &mut hkey, PCWSTR(alg.as_ptr()), PCWSTR(name.as_ptr()),
-                    CERT_KEY_SPEC(0), NCRYPT_OVERWRITE_KEY_FLAG,
-                ).map_err(|e| format!("create key: {e}"))?;
-                let len = 2048u32.to_le_bytes();
-                NCryptSetProperty(NCRYPT_HANDLE(hkey.0), NCRYPT_LENGTH_PROPERTY, &len, NCRYPT_FLAGS(0))
-                    .map_err(|e| format!("set length: {e}"))?;
-                NCryptFinalizeKey(hkey, NCRYPT_FLAGS(0)).map_err(|e| format!("finalize key: {e}"))?;
-            }
-            let pad = BCRYPT_OAEP_PADDING_INFO { pszAlgId: w!("SHA256"), pbLabel: ptr::null_mut(), cbLabel: 0 };
-            let mut needed = 0u32;
-            NCryptEncrypt(hkey, Some(dek), Some(&pad as *const _ as *const c_void), None, &mut needed, NCRYPT_PAD_OAEP_FLAG)
-                .map_err(|e| format!("encrypt size: {e}"))?;
-            let mut out = vec![0u8; needed as usize];
-            let mut written = 0u32;
-            NCryptEncrypt(hkey, Some(dek), Some(&pad as *const _ as *const c_void), Some(&mut out), &mut written, NCRYPT_PAD_OAEP_FLAG)
-                .map_err(|e| format!("encrypt: {e}"))?;
-            out.truncate(written as usize);
-            let _ = NCryptFreeObject(NCRYPT_HANDLE(hkey.0));
+            let result = (|| -> Result<Vec<u8>, String> {
+                let name = to_pcwstr(TPM_KEY_NAME);
+                let mut hkey = NCRYPT_KEY_HANDLE(0);
+                let open = NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0));
+                if let Err(open_err) = open {
+                    let code = open_err.code().0 as u32;
+                    // 只有“密钥确实不存在”时才创建；其他打开失败（权限、TPM 未就绪等）
+                    // 不能覆盖已有持久密钥，否则会使用旧 secrets.bin 全部无法解密。
+                    if code != NTE_NOT_FOUND.0 as u32 && code != NTE_BAD_KEYSET.0 as u32 {
+                        return Err(format!("open key: {open_err}"));
+                    }
+                    let alg = to_pcwstr("RSA");
+                    NCryptCreatePersistedKey(
+                        prov, &mut hkey, PCWSTR(alg.as_ptr()), PCWSTR(name.as_ptr()),
+                        CERT_KEY_SPEC(0), NCRYPT_FLAGS(0),
+                    ).map_err(|e| format!("create key: {e}"))?;
+                    let len = 2048u32.to_le_bytes();
+                    if let Err(e) = NCryptSetProperty(NCRYPT_HANDLE(hkey.0), NCRYPT_LENGTH_PROPERTY, &len, NCRYPT_FLAGS(0)) {
+                        let _ = NCryptFreeObject(NCRYPT_HANDLE(hkey.0));
+                        return Err(format!("set length: {e}"));
+                    }
+                    if let Err(e) = NCryptFinalizeKey(hkey, NCRYPT_FLAGS(0)) {
+                        let _ = NCryptFreeObject(NCRYPT_HANDLE(hkey.0));
+                        return Err(format!("finalize key: {e}"));
+                    }
+                }
+                let pad = BCRYPT_OAEP_PADDING_INFO { pszAlgId: w!("SHA256"), pbLabel: ptr::null_mut(), cbLabel: 0 };
+                let encrypt_result = (|| -> Result<Vec<u8>, String> {
+                    let mut needed = 0u32;
+                    NCryptEncrypt(hkey, Some(dek), Some(&pad as *const _ as *const c_void), None, &mut needed, NCRYPT_PAD_OAEP_FLAG)
+                        .map_err(|e| format!("encrypt size: {e}"))?;
+                    let mut out = vec![0u8; needed as usize];
+                    let mut written = 0u32;
+                    NCryptEncrypt(hkey, Some(dek), Some(&pad as *const _ as *const c_void), Some(&mut out), &mut written, NCRYPT_PAD_OAEP_FLAG)
+                        .map_err(|e| format!("encrypt: {e}"))?;
+                    out.truncate(written as usize);
+                    Ok(out)
+                })();
+                let _ = NCryptFreeObject(NCRYPT_HANDLE(hkey.0));
+                encrypt_result
+            })();
             let _ = NCryptFreeObject(NCRYPT_HANDLE(prov.0));
-            Ok(out)
+            result
         }
     }
 
@@ -367,14 +395,17 @@ mod win {
     pub fn delete_tpm_key() -> Result<(), String> {
         unsafe {
             let mut prov = NCRYPT_PROV_HANDLE(0);
-            if NCryptOpenStorageProvider(&mut prov, w!("Microsoft Platform Crypto Provider"), 0).is_err() { return Ok(()); }
+            NCryptOpenStorageProvider(&mut prov, w!("Microsoft Platform Crypto Provider"), 0)
+                .map_err(|e| format!("open provider: {e}"))?;
             let name = to_pcwstr(TPM_KEY_NAME);
             let mut hkey = NCRYPT_KEY_HANDLE(0);
-            if NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0)).is_ok() {
-                let _ = NCryptFreeObject(NCRYPT_HANDLE(hkey.0));
-            }
+            let result = if NCryptOpenKey(prov, &mut hkey, PCWSTR(name.as_ptr()), CERT_KEY_SPEC(0), NCRYPT_FLAGS(0)).is_ok() {
+                NCryptDeleteKey(hkey, 0).map_err(|e| format!("delete key: {e}"))
+            } else {
+                Ok(())
+            };
             let _ = NCryptFreeObject(NCRYPT_HANDLE(prov.0));
-            Ok(())
+            result
         }
     }
 }

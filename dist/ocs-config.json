@@ -10,6 +10,7 @@
       "title": "${title}",
       "options": "${options}",
       "type": "${type}",
+      "token": "<本机 API 令牌，请使用 GUI 顶部「复制 OCS 配置」生成>",
       "images": { "handler": "return (env) => env.images" }
     },
     "handler": "return (res) => res.code===1 ? [res.q, res.a] : undefined"
